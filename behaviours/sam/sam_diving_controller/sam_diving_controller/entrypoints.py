@@ -48,6 +48,8 @@ from smarc_msgs.msg import Topics as SMaRCTopics
 
 def _build_main(node, rates: Rates) -> Components:
 
+    # Lazy import (upstream keeps acados out of PID modes); must be local to the builder.
+    from .controllers.DiveControllerMPC import DiveControllerMPC
     dive_pub = DivePub(node)
     dive_sub = DiveSub(node, dive_pub)
 
@@ -120,6 +122,8 @@ def _build_pid_trajectory_tracking(node, rates: Rates) -> Components:
 
 def _build_mpc_wp_following(node, rates: Rates) -> Components:
 
+    # Lazy import (upstream keeps acados out of PID modes); must be local to the builder.
+    from .controllers.DiveControllerMPC import DiveControllerMPC
     param = DivingModelParam(node).get_param()
     action_type = ActionType(BaseAction)
     heartbeat_topic = SMaRCTopics.WARA_PS_ACTION_SERVER_HB_TOPIC
@@ -141,6 +145,8 @@ def _build_mpc_wp_following(node, rates: Rates) -> Components:
 
 def _build_mpc_trajectory_tracking(node, rates: Rates) -> Components:
 
+    # Lazy import (upstream keeps acados out of PID modes); must be local to the builder.
+    from .controllers.DiveControllerMPC import DiveControllerMPC
     param = DivingModelParam(node).get_param()
     action_type = ActionType(BaseAction)
 
