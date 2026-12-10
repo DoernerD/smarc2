@@ -1,4 +1,11 @@
 #!/usr/bin/python3
+"""ROS wrapper of the MPCC path-following controller.
+
+The control logic is smarc_modelling.control.mpcc_controller.MPCCController
+(also driven by the Python closed-loop simulation). This class does the ROS
+side: parameters, mission states, message conversion (FLU -> FRD), platform
+signs, publishing, the trace file and the convenience topics.
+"""
 
 import atexit
 import csv
@@ -8,13 +15,10 @@ import time
 import numpy as np
 from geometry_msgs.msg import Pose, PoseStamped
 from nav_msgs.msg import Odometry
-from scipy.interpolate import CubicSpline, PchipInterpolator
-from scipy.optimize import minimize_scalar
 from scipy.spatial.transform import Rotation as R
 from smarc_control_msgs.msg import ControlInput
-from smarc_modelling.control.control import *
 from smarc_modelling.control.mpcc_config import load_config
-from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
+from smarc_modelling.control.mpcc_controller import TRACE_HEADER, MPCCController
 
 from sam_diving_controller.controllers.DiveControllerInterface import (
     DiveControllerInterface,
@@ -27,7 +31,6 @@ class DiveControllerMPC(DiveControllerInterface):
     def __init__(
         self, node, dive_pub, dive_sub, param, ref_is_trajectory=False, rate=0.1
     ):
-
         self._node = node
         self._dive_sub = dive_sub
         self._dive_pub = dive_pub
@@ -45,19 +48,8 @@ class DiveControllerMPC(DiveControllerInterface):
         self._input = None
         self._control_ref = None
         self.waypoint = None
+        self.ref_is_traj = ref_is_trajectory
 
-        self.pred_mpc = []
-
-        # Declare counter
-        self.traj_len = 0
-        self.traj_index = 0
-
-        # Variables for the actuator state estimators where we don't get feedback
-        self.a_hat_stern = 0.0
-        self.a_hat_rudder = 0.0
-        self.rpm_hat_1 = 0.0
-        self.rpm_hat_2 = 0.0
-        
         # MPCC configuration (smarc_modelling control/config/mpcc_default.yaml),
         # optionally merged with a user file and ';'-separated dotted overrides.
         self._node.declare_parameter("mpcc_config", "")
@@ -65,24 +57,11 @@ class DiveControllerMPC(DiveControllerInterface):
         cfg_path = self._node.get_parameter("mpcc_config").get_parameter_value().string_value
         cfg_over = self._node.get_parameter("mpcc_overrides").get_parameter_value().string_value
         self.cfg = load_config(cfg_path or None, [o for o in cfg_over.split(";") if o.strip()])
-        cfg = self.cfg
         self._loginfo(f"MPCC config: {cfg_path or 'default'}; overrides: {cfg_over or 'none'}")
 
-        # Completion: all conditions held for `debounce` consecutive ticks.
-        self._vel_stop_threshold = cfg["completion"]["speed"]
-        self._final_pos_tolerance = cfg["completion"]["position"]
-        self._completion_debounce_required = cfg["completion"]["debounce"]
-        self._completion_debounce_count = 0
-
-        # Extract the CasADi model
-        sam = SAM_casadi(dt=self._dt)
-
-        # Flag if you want to rebuild the OCP or not (if changes has been made to the MPC)
+        # Rebuild the solver even if a build for these settings exists.
         self._node.declare_parameter("build_ocp", False)
-        self.build_ocp = self._node.get_parameter(
-            "build_ocp"
-        ).get_parameter_value().bool_value
-        build = self.build_ocp
+        build = self._node.get_parameter("build_ocp").get_parameter_value().bool_value
 
         # Platform: frames, actuator signs, tank walls (config/platform_<name>.yaml).
         self.platform = platform_from_node(self._node)
@@ -94,144 +73,52 @@ class DiveControllerMPC(DiveControllerInterface):
                 "The controller will not engage the actuators until they are set.")
         self._loginfo(f"Platform signs: {self.platform['signs']}")
 
-        # OCP (built into a directory keyed by the compiled settings; built if missing).
-        self.N_horizon = int(cfg["ocp"]["horizon"])
-        self.mpc_rate = float(cfg["ocp"]["step"])
-        self.nmpc = NMPC(sam, self.mpc_rate, self.N_horizon, update_solver_settings=build,
-                         config=cfg, walls=self.platform.get("walls"))
-        self.nx = self.nmpc.nx  # State vector length + control vector
-        self.nu = self.nmpc.nu  # Control derivative vector length
-        self.simU = np.zeros(self.nu)
+        # Path interpolator per axis: cubic (not-a-knot) or pchip.
+        interps = []
+        for ax in "xyz":
+            self._node.declare_parameter(f"mpcc_{ax}_interpolator", "cubic")
+            interps.append(self._node.get_parameter(
+                f"mpcc_{ax}_interpolator").get_parameter_value().string_value)
 
-        self.wp_array = np.zeros(self.nx + self.nu)
+        log_fns = {"info": self._loginfo, "warn": self._logwarn, "info_once": self._loginfo_once}
+        self.ctrl = MPCCController(
+            self.cfg, walls=self.platform.get("walls"), build=build, rate=self._dt,
+            interpolators=interps, ref_is_trajectory=ref_is_trajectory,
+            log=lambda level, msg: log_fns[level](msg))
+        self.ctrl.tv_map = lambda stern, rudder: (self._signs.stern(stern), self._signs.rudder(rudder))
+        self.N_horizon = self.ctrl.N_horizon
+        self.nmpc = self.ctrl.nmpc
 
-        self.ref = np.zeros((self.N_horizon, (self.nx + self.nu)))
-
-        # Goal position [x, y, z] of the final trajectory waypoint.
-        # Appended to every parameter vector sent to the OCP solver so the
-        # braking/speed-funnel constraint can compute dist-to-goal at each stage.
-        self._goal_pos = np.zeros(3)
-
-        # ---- MPCC progress state --------------------------------------------------
-        self.theta = 0.0             # current arc-length progress along the path
-        self.v_theta = cfg["init"]["v_theta"]  # progress speed; seeded > 0 so theta advances from the first solve
-        self.delta_v_theta = 0.0
-        self.theta_total = 0.0       # total arc-length of the loaded trajectory
-        self.arc_lengths = None      # cumulative arc-length at each waypoint
-        self.path_t_hat = np.zeros((self.N_horizon, 3))    # lookahead tangent per stage (used by cost)
-        self.path_t_local = np.zeros((self.N_horizon, 3))  # local tangent at theta_hat per stage (used by track constraint)
-        self.path_theta_hat = np.zeros(self.N_horizon)     # linearization point per stage
-        # Terminal-stage local tangent (tracked separately so the terminal
-        # parameter vector can carry it without indexing past path_t_local).
-        self._terminal_t_local = np.zeros(3)
-        self._v_target = cfg["progress"]["v_target"]  # progress-speed target (m/s)
-        self._depth_locked = False   # armed once z crosses addons.depth_lock.threshold
-        self._wall_locked = False    # armed once x crosses addons.wall_lock.threshold
-
-        # Per-axis path interpolators (built in _compute_arc_lengths).  Each
-        # is CubicSpline or PchipInterpolator per the mpcc_*_interpolator ROS
-        # params.  Both types expose spline(s) and spline(s, 1) with the same
-        # call signature so _get_path_geometry is interpolator-agnostic.
-        # Current launch defaults: x=cubic, y=pchip, z=cubic -- see the
-        # launch file for the reasoning (y=pchip avoids C2 ringing through
-        # stretches of equal-y waypoints followed by a sharp y-change).
-        self._spl_x = None           # arc_length -> x
-        self._spl_y = None           # arc_length -> y
-        self._spl_z = None           # arc_length -> z
-        
-        # Spline evaluation
-        self.spl_eval_x = None
-        self.spl_eval_y = None
-        self.spl_eval_z = None
-        self.n_eval = 100
-
-        # Run the MPC setup
-        self.ocp_solver, self.integrator = self.nmpc.setup()
-
-
-        # NOTE: This needs to happen in the update function with some check
-        # before proceeding. Otherwise, you don't get the right data from the
-        # dive sub node, because it's not yet spinning and thus doesn't get the
-        # topics yet.
-        self._initialized = False
         self._prev_commanding = False
-
-        self.ref_is_traj = ref_is_trajectory
-
-        # Keep state and reference in the same frame convention.
-        # NOTE: Set to False if trajectory is already generated in FRD/NED convention!
-        # Your create_turbo_turn_path.py uses USE_NED_CONVENTION=True, so it's already FRD.
-        self.convert_trajectory_to_frd = False
-
         self._loginfo("Dive Controller created")
 
-        self._acados_status = {
-            0: "ACADOS_SUCCESS",
-            1: "ACADOS_NAN_DETECTED",
-            2: "ACADOS_MAXITER",
-            3: "ACADOS_MINSTEP",
-            4: "ACADOS_QP_FAILURE",
-            5: "ACADOS_READY",
-            6: "ACADOS_UNBOUNDED",
-        }
-
-        # Set True (or use param debug_print_ref_state) to log reference vs state (e.g. port/starboard debug)
+        # Log reference vs state every `throttle` successful ticks.
         self._node.declare_parameter("debug_print_ref_state", False)
         self._print_ref_state_debug = self._node.get_parameter(
-            "debug_print_ref_state"
-        ).get_parameter_value().bool_value
-        # Every-N ticks between rosout dumps when debug_print_ref_state=True.
-        # Set to 1 for every-tick trace (useful for basin-of-attraction
-        # analysis on hard trajectories).
+            "debug_print_ref_state").get_parameter_value().bool_value
         self._node.declare_parameter("debug_print_ref_state_throttle", 10)
         self._print_ref_state_period = max(1, int(self._node.get_parameter(
-            "debug_print_ref_state_throttle"
-        ).get_parameter_value().integer_value))
+            "debug_print_ref_state_throttle").get_parameter_value().integer_value))
         self._print_ref_state_throttle = 0
 
-        # Per-axis path interpolator.  Default "cubic" preserves the
-        # existing behaviour.  Set to "pchip" to use PchipInterpolator
-        # (C1, monotone-preserving) on that axis — useful on trajectories
-        # with near-collinear waypoints followed by a sharp direction
-        # change, where the not-a-knot cubic spline oscillates and makes
-        # the MPCC linearization tangent nondeterministic around the
-        # turn.  ``gentle_dive_test`` is exactly that pattern on y.
-        self._node.declare_parameter("mpcc_x_interpolator", "cubic")
-        self._node.declare_parameter("mpcc_y_interpolator", "cubic")
-        self._node.declare_parameter("mpcc_z_interpolator", "cubic")
-        self._mpcc_x_interp = self._node.get_parameter(
-            "mpcc_x_interpolator"
-        ).get_parameter_value().string_value.lower()
-        self._mpcc_y_interp = self._node.get_parameter(
-            "mpcc_y_interpolator"
-        ).get_parameter_value().string_value.lower()
-        self._mpcc_z_interp = self._node.get_parameter(
-            "mpcc_z_interpolator"
-        ).get_parameter_value().string_value.lower()
-
-        # ---- Per-tick CSV trace ---------------------------------------------
-        # When ``debug_trace_csv_path`` is non-empty, open a CSV at that
-        # path and write one row per control tick with the full MPCC
-        # diagnostic state.  Intended to replace rosout parsing for
-        # basin-of-attraction A/B experiments.  File is flushed after
-        # every row and closed on process exit.
+        # Per-tick CSV trace (TRACE_HEADER columns), flushed every row.
         self._node.declare_parameter("debug_trace_csv_path", "")
         self._debug_trace_csv_path = self._node.get_parameter(
-            "debug_trace_csv_path"
-        ).get_parameter_value().string_value
+            "debug_trace_csv_path").get_parameter_value().string_value
         self._trace_file = None
         self._trace_writer = None
         self._trace_t0 = None
         if self._debug_trace_csv_path:
             self._open_trace_csv(self._debug_trace_csv_path)
 
+    # Controller state, for the convenience publisher and tools.
+    theta = property(lambda self: self.ctrl.theta)
+    v_theta = property(lambda self: self.ctrl.v_theta)
+    simU = property(lambda self: self.ctrl.simU)
+    pred_mpc = property(lambda self: self.ctrl.pred_mpc)
+    ref = property(lambda self: self.ctrl.ref)
 
     def update(self):
-        """
-        This is where all the magic happens.
-        """
-        t_loop_start = time.time()
-        cfg = self.cfg
         mission_state = self._dive_sub.get_mission_state()
 
         has_ref = self.get_reference()
@@ -271,557 +158,197 @@ class DiveControllerMPC(DiveControllerInterface):
         if not has_ref:
             return
 
-        convert_state = True
         self._current_state_in_mocap = self._dive_sub.get_states_in_mocap()
-
         if self._current_state_in_mocap is None:
-            self._loginfo(f"No state available yet.")
+            self._loginfo("No state available yet.")
             return
 
-        self._current_state = self.convert_flu_to_frd(
-            self._current_state_in_mocap, convert_state
-        )
+        self._current_state = self.convert_flu_to_frd(self._current_state_in_mocap, True)
         self._current_control = self._dive_sub.get_control_input()
 
-        if not self._initialized:
-            self.initialize_mpc()
+        x13 = self._odom_to_x13(self._current_state)
+        vbs = self._signs.vbs_fb(self._current_control["vbs"])
+        lcg = self._signs.lcg_fb(self._current_control["lcg"])
 
-        x_current = self.get_state_array(
-            self._current_state,
-            self._current_control,
-            is_init_state=self._initialized,
-            is_trajectory=self.ref_is_traj,
-        )
-        start_ref_time = time.time()
-        self.get_current_ref_array()
-        end_ref_time = time.time()
-        np.set_printoptions(precision=3)
-        # ---- NaN guard ----
-        if np.any(np.isnan(x_current)):
-            nan_idx = np.where(np.isnan(x_current))[0]
-            self._logwarn(f"NaN in x_current at indices {nan_idx} — skipping solve")
+        trace_time = None
+        if self._trace_writer is not None:
+            def trace_time():
+                now = time.time()
+                return (now - self._trace_t0 if self._trace_t0 is not None else 0.0), now
+
+        res = self.ctrl.step(x13, vbs, lcg, trace_time=trace_time, debug=self._print_ref_state_debug)
+
+        if res.command is None:
             self._set_actuators_neutral()
-            return
-
-        # ---- Depth lock: once deep enough, raise the box z_min (no resurfacing) ----
-        dl = cfg["addons"]["depth_lock"]
-        z_now = x_current[2]
-        if dl["enabled"] and not self._depth_locked and z_now >= dl["threshold"]:
-            self._depth_locked = True
-            self._loginfo(f"Depth lock armed at z={z_now:.2f} m (threshold={dl['threshold']}, min={dl['min']})")
-        if self._depth_locked:
-            idx = self.nmpc.IDX_Z_BOX
-            for k in range(1, self.N_horizon + 1):
-                lbx = self.ocp_solver.constraints_get(k, "lbx")
-                if lbx[idx] < dl["min"]:
-                    lbx[idx] = dl["min"]
-                    self.ocp_solver.constraints_set(k, "lbx", lbx)
-
-        # ---- Wall lock: once clear of the start wall, raise the box x_min ----
-        wl = cfg["addons"]["wall_lock"]
-        x_now = x_current[0]
-        if wl["enabled"] and not self._wall_locked and x_now >= wl["threshold"]:
-            self._wall_locked = True
-            self._loginfo(f"Wall lock armed at x={x_now:.2f} m (threshold={wl['threshold']}, min={wl['min']})")
-        if self._wall_locked:
-            idx = self.nmpc.IDX_X_BOX
-            for k in range(1, self.N_horizon + 1):
-                lbx = self.ocp_solver.constraints_get(k, "lbx")
-                if lbx[idx] < wl["min"]:
-                    lbx[idx] = wl["min"]
-                    self.ocp_solver.constraints_set(k, "lbx", lbx)
-
-        # ---- Parameters and progress-speed targets per stage ----
-        self._set_stage_params_and_yref()
-        p_terminal = self._terminal_params()
-        self.ocp_solver.set(self.N_horizon, "p", p_terminal)
-        yref_e = np.zeros(self.nmpc.n_terminal_cost)
-        yref_e[4] = cfg["progress"]["terminal_v_theta"]
-        self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
-
-        # Set current state
-        self.ocp_solver.set(0, "lbx", x_current)
-        self.ocp_solver.set(0, "ubx", x_current)
-
-        start_time = time.time()
-        status = self.ocp_solver.solve()
-        end_time = time.time()
-
-        # ---- Recovery on solver failure ----
-        if status != 0:
-            stat_name = self._acados_status.get(status, f"UNKNOWN({status})")
-            qnorm = np.linalg.norm(x_current[3:7])
-            self._logwarn(
-                f"Solver failed: {stat_name} | "
-                f"pos=({x_current[0]:.2f},{x_current[1]:.2f},{x_current[2]:.2f}) "
-                f"vel=({x_current[7]:.3f},{x_current[8]:.3f},{x_current[9]:.3f}) "
-                f"qnorm={qnorm:.4f} "
-                f"lcg={x_current[14]:.1f} vbs={x_current[13]:.1f} "
-                f"rpm=({x_current[17]:.0f},{x_current[18]:.0f}) "
-                f"stern={x_current[15]:.4f} rudder={x_current[16]:.4f} "
-                f"theta={self.theta:.2f}/{self.theta_total:.2f} "
-                f"v_theta={self.v_theta:.3f}"
-            )
-            # Light recovery: more SQP iterations on the current iterate.
-            for attempt in range(cfg["recovery"]["light_solves"]):
-                status = self.ocp_solver.solve()
-                if status == 0:
-                    self._loginfo(f"Light recovery after {attempt+1} extra iterations")
-                    break
-
-            # Tier 2 — heavy recovery: reset everything and re-seed.
-            if status != 0:
-                self._logwarn("Light recovery failed, performing full reset")
-                try:
-                    self.ocp_solver.reset()
-                except Exception:
-                    pass
-                for stg in range(self.N_horizon + 1):
-                    self.ocp_solver.set(stg, "x", x_current)
-                for stg in range(self.N_horizon):
-                    self.ocp_solver.set(stg, "u", np.zeros(self.nu))
-                self.ocp_solver.set(0, "lbx", x_current)
-                self.ocp_solver.set(0, "ubx", x_current)
-                for stg in range(self.N_horizon):
-                    self.ocp_solver.set(stg, "p", self._stage_params(stg))
-                self.ocp_solver.set(self.N_horizon, "p", p_terminal)
-                for attempt in range(cfg["recovery"]["heavy_solves"]):
-                    status = self.ocp_solver.solve()
-                    if status == 0:
-                        self._loginfo(f"Heavy recovery after {attempt+1} re-solves")
-                        break
-            end_time = time.time()
-
-        # simulate system
-        self.simU = self.ocp_solver.get(0, "u")
-        simX = self.ocp_solver.get(0, "x")
-
-        self.pred_mpc = []
-        for j in range(self.N_horizon + 1):
-            self.pred_mpc.append(self.ocp_solver.get(j, "x"))
-
-        mpc_solution = self.integrator.simulate(x=x_current, u=self.simU)
-
-        if mpc_solution is None:
-            self._set_actuators_neutral()
-        elif status != 0:
-            self._logwarn("Recovery failed — setting actuators neutral")
-            self._set_actuators_neutral()
+            if res.mpc_solution is None:
+                return
         else:
-            self.set_publishers(mpc_solution)
-            # Optional: log reference vs state and actual rudder/stern command (after solve)
-            if self._print_ref_state_debug:
+            self.set_publishers(res.command)
+            if res.debug is not None:
                 self._print_ref_state_throttle += 1
                 if self._print_ref_state_throttle >= self._print_ref_state_period:
                     self._print_ref_state_throttle = 0
-                    self.print_reference_vs_state_debug(
-                        x_current,
-                        mpc_solution=mpc_solution,
-                        solver_status=status,
-                    )
+                    self._loginfo(res.debug)
 
-        # Always emit the CSV trace row when enabled — the file is the
-        # primary diagnostic surface; rosout is just for live spot-checks.
-        if self._trace_writer is not None:
-            self._write_trace_row(
-                x_current=x_current,
-                mpc_solution=mpc_solution,
-                solver_status=status,
-                solve_time=end_time - start_time,
-            )
+        if res.trace_row is not None and self._trace_writer is not None:
+            try:
+                self._trace_writer.writerow(res.trace_row)
+            except Exception as exc:
+                self._logwarn(f"trace CSV write failed, disabling trace: {exc}")
+                self._close_trace_csv()
+                self._trace_writer = None
 
-        # Actuator state estimators: integrate commanded rates to track actuator
-        # states. All rates are in model convention; sign is applied in
-        # _map_actuator_commands / _rpm1_sign() at publishing time.
-        u_k = self.ocp_solver.get(0, "u")
-        tv_clip = cfg["estimator"]["thrust_vector_clip"]
-        rpm_lo, rpm_hi = cfg["bounds"]["rpm"]
-        self.a_hat_stern = np.clip(self.a_hat_stern + self._dt * u_k[2], -tv_clip, tv_clip)
-        self.a_hat_rudder = np.clip(self.a_hat_rudder + self._dt * u_k[3], -tv_clip, tv_clip)
-        self.rpm_hat_1 = np.clip(self.rpm_hat_1 + self._dt * u_k[4], rpm_lo, rpm_hi)
-        self.rpm_hat_2 = np.clip(self.rpm_hat_2 + self._dt * u_k[5], rpm_lo, rpm_hi)
-        
-        self.delta_v_theta = u_k[6]
+        self._dive_sub.set_current_idx(res.traj_idx)
+        self._loginfo(res.info)
 
-        # Progress update: theta from projecting the position onto the path
-        # (bounded search around the last theta), v_theta from the solver.
-        start_theta_time = time.time()
-        if mpc_solution is not None and status == 0 and self.ref_is_traj and self.theta_total > 0:
-            p_now = x_current[:3]
-            pj = cfg["progress"]["projection"]
-            search_window = max(pj["window_min"], self.v_theta * self._dt * pj["window_ticks"])
-            theta_proj = self._project_onto_path(
-                p_now, theta_hint=self.theta, window=search_window
-            )
-            theta_old = self.theta
-            if cfg["addons"]["progress_ratchet"]["enabled"]:
-                self.theta = np.clip(max(theta_proj, theta_old), 0.0, self.theta_total)
-            else:
-                self.theta = np.clip(theta_proj, 0.0, self.theta_total)
+    # ---- references ------------------------------------------------------------
 
-            v_theta_solver = float(mpc_solution[self.nmpc.N_PHYS_STATES + 1])
-            if cfg["addons"]["progress_speed_floor"]["enabled"]:
-                self.v_theta = max(v_theta_solver, cfg["addons"]["progress_speed_floor"]["value"])
-            else:
-                self.v_theta = v_theta_solver
+    def get_reference(self):
+        if self.ref_is_traj and not self.ctrl.initialized:
+            trajectory = self._dive_sub.get_path()
+            if trajectory is None:
+                self._loginfo_once("No trajectory received")
+                return False
+            trajectory = np.array(trajectory)
+            self._loginfo("get ref")
+            self._loginfo(f"trajectory: {trajectory}")
+            self.ctrl.set_path(trajectory)
 
-        end_theta_time = time.time()
-        theta_solver = float(self.ocp_solver.get(1, "x")[self.nmpc.N_PHYS_STATES])
+        elif not self.ref_is_traj:
+            if not self._dive_sub.has_waypoint():
+                self._loginfo("No waypoint available")
+                return False
+            waypoint_in_mocap = self._dive_sub.get_waypoint()
+            if waypoint_in_mocap is None:
+                self._loginfo("waypoint_in_mocap is None")
+                return False
+            self.waypoint = self.convert_wp_to_odometry(waypoint_in_mocap)
+            p = self.waypoint.pose.pose.position
+            o = self.waypoint.pose.pose.orientation
+            self.ctrl.set_waypoint([p.x, p.y, p.z], [o.w, o.x, o.y, o.z])
 
-        # Completion detection: theta-based (MPCC) + position/velocity check.
-        theta_near_end = (
-            self.theta_total > 0 and self.theta >= self.theta_total - cfg["completion"]["near_end"]
-        )
-        if self.ref_is_traj and theta_near_end:
-            p_current_3d = x_current[:3]
-            total_speed = np.linalg.norm(x_current[7:10])
-            d_to_final = np.linalg.norm(p_current_3d - self.trajectory[-1, :3])
-            stopped = total_speed < self._vel_stop_threshold
-            at_goal = d_to_final < self._final_pos_tolerance
+        return True
 
-            self._loginfo(
-                f"Final WP: speed={total_speed:.3f} m/s, d={d_to_final:.3f} m, "
-                f"debounce={self._completion_debounce_count}/{self._completion_debounce_required}"
-            )
+    # ---- message conversion ------------------------------------------------------
 
-            if stopped and at_goal:
-                self._completion_debounce_count += 1
-            else:
-                self._completion_debounce_count = 0
+    @staticmethod
+    def _odom_to_x13(msg):
+        p, o = msg.pose.pose.position, msg.pose.pose.orientation
+        v, w = msg.twist.twist.linear, msg.twist.twist.angular
+        return np.array([p.x, p.y, p.z, o.w, o.x, o.y, o.z, v.x, v.y, v.z, w.x, w.y, w.z])
 
-            if self._completion_debounce_count >= self._completion_debounce_required:
-                self._loginfo_once("Trajectory complete — signalling COMPLETED")
-                self._dive_sub.set_current_idx(self.traj_len)
-            else:
-                self._dive_sub.set_current_idx(max(0, self.traj_len - 1))
+    def get_state_array(self, state_msg, control_msg, is_init_state=False, is_trajectory=False):
+        """Augmented state (21) from messages, as the controller builds it."""
+        x = self.ctrl.get_state_array(self._odom_to_x13(state_msg),
+                                      self._signs.vbs_fb(control_msg["vbs"]),
+                                      self._signs.lcg_fb(control_msg["lcg"]))
+        if is_init_state and not is_trajectory:
+            x[17] = 1e-6
+            x[18] = 1e-6
+        return x
+
+    def convert_flu_to_frd(self, flu_msg, convert_state=True):
+        """Odometry from FLU to FRD: quaternion x Rx(180), v, w, q, r negated."""
+        if not convert_state:
+            return flu_msg
+        frd = Odometry()
+        frd.header.frame_id = flu_msg.header.frame_id
+        frd.header.stamp = flu_msg.header.stamp
+        frd.pose.pose.position.x = flu_msg.pose.pose.position.x
+        frd.pose.pose.position.y = flu_msg.pose.pose.position.y
+        frd.pose.pose.position.z = flu_msg.pose.pose.position.z
+        o = flu_msg.pose.pose.orientation
+        quat = self.quat_flu_to_frd([o.w, o.x, o.y, o.z])
+        frd.pose.pose.orientation.w = quat[0]
+        frd.pose.pose.orientation.x = quat[1]
+        frd.pose.pose.orientation.y = quat[2]
+        frd.pose.pose.orientation.z = quat[3]
+        lin, ang = flu_msg.twist.twist.linear, flu_msg.twist.twist.angular
+        frd.twist.twist.linear.x = lin.x
+        frd.twist.twist.linear.y = -lin.y
+        frd.twist.twist.linear.z = -lin.z
+        frd.twist.twist.angular.x = ang.x
+        frd.twist.twist.angular.y = -ang.y
+        frd.twist.twist.angular.z = -ang.z
+        return frd
+
+    @staticmethod
+    def quat_flu_to_frd(q_flu):
+        """[w, x, y, z] FLU -> [w, x, y, z] FRD (right-multiply by Rx(180))."""
+        r_frd = R.from_quat([q_flu[1], q_flu[2], q_flu[3], q_flu[0]]).as_matrix() \
+            @ R.from_euler("x", 180, degrees=True).as_matrix()
+        q = R.from_matrix(r_frd).as_quat()
+        return np.array([q[3], q[0], q[1], q[2]])
+
+    def convert_wp_to_odometry(self, wp_msg):
+        odom_wp = Odometry()
+        if isinstance(wp_msg, PoseStamped):
+            odom_wp.header.frame_id = wp_msg.header.frame_id
+            odom_wp.header.stamp = wp_msg.header.stamp
+            odom_wp.pose.pose = wp_msg.pose
+        elif isinstance(wp_msg, Pose):
+            odom_wp.header.frame_id = "/mocap"
+            odom_wp.header.stamp = self._node.get_clock().now().to_msg()
+            odom_wp.pose.pose.position = wp_msg.position
+            odom_wp.pose.pose.orientation = wp_msg.orientation
+        elif isinstance(wp_msg, Odometry):
+            odom_wp = wp_msg
         else:
-            self._dive_sub.set_current_idx(self.traj_index)
+            return None
+        return odom_wp
 
-        t_loop_end = time.time()
-        t_loop = t_loop_end - t_loop_start
-        np.set_printoptions(precision=3)
-        s = f"\nNMPC INFO\n"
-        s += f"NMPC solver status: {status}\n"
-        s += f"MPC solve time: {end_time - start_time:.3f} s, \n"
-        s += f"Ref loop time: {end_ref_time - start_ref_time:.3f} s\n"
-        s += f"Theta loop time: {end_theta_time - start_theta_time:.3f} s\n"
-        s += f"Loop time: {t_loop:.3f} s, dt: {self._dt:.3f} s\n"
-        s += f"MPC pred: x: {simX[0]:.3f}, y: {simX[1]:.3f}, z: {simX[2]:.3f}\n"
-        s += f"current state: x: {x_current[0]:.3f}, y: {x_current[1]:.3f}, z: {x_current[2]:.3f}\n"
-        s += f"velocities: u: {x_current[7]:.3f}, v: {x_current[8]:.3f}, w: {x_current[9]:.3f}\n"
-        s += f"refs: x: {self.ref[0, 0]:.3f}, y: {self.ref[0, 1]:.3f}, z: {self.ref[0, 2]:.3f}\n"
-        s += f"theta: {self.theta:.3f}/{self.theta_total:.3f} (solver: {theta_solver:.3f}), v_theta: {self.v_theta:.3f} (solver: {mpc_solution[self.nmpc.N_PHYS_STATES + 1]:.3f}), delta_v_theta: {self.delta_v_theta:.3f}\n"
-        tr = self._terminal_ref[:3]
-        s += f"traj idx: {self.traj_index}/{self.traj_len}, term_ref: ({tr[0]:.2f}, {tr[1]:.2f}, {tr[2]:.2f})\n"
-        s += f"u_vbs = {mpc_solution[13]:.3f}, u_lcg = {mpc_solution[14]:.3f} (state: vbs={x_current[13]:.1f}, lcg={x_current[14]:.1f})\n"
+    # ---- output ------------------------------------------------------------------
 
-        u_stern, u_rudder = self._map_actuator_commands(mpc_solution)
-        s += f"MPC Output: u_stern = {u_stern:.3f} u_rudder = {u_rudder:.3f}\n"
-        s += f" u_rpm1 = {mpc_solution[17]:.3f} u_rpm2 = {mpc_solution[18]:.3f}\n"
+    def set_publishers(self, command):
+        """Publish a command (model convention) with the platform signs.
+        ControlInput stays in model convention."""
+        u_stern, u_rudder = self.ctrl.tv_map(command["stern"], command["rudder"])
+        self._dive_pub.set_vbs(self._signs.vbs_cmd(command["vbs"]))
+        self._dive_pub.set_lcg(self._signs.lcg_cmd(command["lcg"]))
+        self._dive_pub.set_thrust_vector(u_rudder, u_stern)
+        self._dive_pub.set_rpm(self._signs.rpm1(command["rpm1"]), self._signs.rpm2(command["rpm2"]))
 
-        self._loginfo(s)
+        self._input = ControlInput()
+        self._input.vbs = command["vbs"]
+        self._input.lcg = command["lcg"]
+        self._input.thrustervertical = u_stern
+        self._input.thrusterhorizontal = u_rudder
+        self._input.thrusterrpm1 = float(command["rpm1"])
+        self._input.thrusterrpm2 = float(command["rpm2"])
 
-        return
+        ref = self.ctrl.ref
+        if ref is not None:
+            self._ref = Odometry()
+            self._ref.pose.pose.position.x = ref[0, 0]
+            self._ref.pose.pose.position.y = ref[0, 1]
+            self._ref.pose.pose.position.z = ref[0, 2]
+            self._ref.pose.pose.orientation.w = ref[0, 3]
+            self._ref.pose.pose.orientation.x = ref[0, 4]
+            self._ref.pose.pose.orientation.y = ref[0, 5]
+            self._ref.pose.pose.orientation.z = ref[0, 6]
+            self._ref.twist.twist.linear.x = ref[0, 7]
+            self._ref.twist.twist.linear.y = ref[0, 8]
+            self._ref.twist.twist.linear.z = ref[0, 9]
+            self._ref.twist.twist.angular.x = ref[0, 10]
+            self._ref.twist.twist.angular.y = ref[0, 11]
+            self._ref.twist.twist.angular.z = ref[0, 12]
 
-
-    def _stage_params(self, stage):
-        """Parameter vector of one stage (layout in control.NMPC)."""
-        ref_row = self.ref[stage, :] if stage < self.ref.shape[0] else self.ref[-1, :]
-        return np.r_[ref_row, self._goal_pos,
-                     self.path_t_hat[stage], self.path_theta_hat[stage],
-                     self.path_t_local[stage]]
-
-    def _terminal_params(self, terminal_ref=None):
-        if terminal_ref is None:
-            terminal_ref = getattr(self, '_terminal_ref', self.ref[-1, :])
-        return np.r_[terminal_ref, self._goal_pos,
-                     self.path_t_hat[-1], self.path_theta_hat[-1],
-                     self._terminal_t_local]
-
-    def _set_stage_params_and_yref(self):
-        """Stage parameters, and the progress-speed target per stage: v_target,
-        ramped down to the floor over the last `distance` of path when
-        addons.end_speed_ramp is on."""
-        ramp = self.cfg["addons"]["end_speed_ramp"]
-        for stage in range(self.N_horizon):
-            self.ocp_solver.set(stage, "p", self._stage_params(stage))
-            yref_k = np.zeros(self.nmpc.n_stage_cost)
-            if self.ref_is_traj and self.theta_total > 0 and ramp["enabled"]:
-                remaining_k = max(self.theta_total - self.path_theta_hat[stage], 0.0)
-                yref_k[4] = max(ramp["floor"], self._v_target * (remaining_k / ramp["distance"]))
-            else:
-                yref_k[4] = self._v_target
-            self.ocp_solver.cost_set(stage, "yref", yref_k)
-
-    def _map_actuator_commands(self, mpc_solution):
-        """Map the model's stern and rudder angles to platform commands
-        (platform signs thrust_vertical / thrust_horizontal). The estimators
-        a_hat_stern / a_hat_rudder stay in model convention."""
-        return self._signs.stern(mpc_solution[15]), self._signs.rudder(mpc_solution[16])
-
-    def _yaw_from_state_quat(self, q_wxyz):
-        """Extract yaw (rad) from state quaternion [w, x, y, z] via xyz euler."""
-        if np.any(np.isnan(q_wxyz)) or len(q_wxyz) < 4:
-            return np.nan
-        q_xyzw = [q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]]
-        return R.from_quat(q_xyzw).as_euler("xyz")[2]
-
-    # ---- MPCC path geometry helpers ------------------------------------------
-
-    def _build_axis_interpolator(self, s, values, bc, kind, axis_label):
-        """Build the 1-D spline for a single axis (x / y / z).
-
-        ``kind`` is the ROS-param string (``"cubic"`` / ``"pchip"``).
-        Both types support first-derivative queries (spline(s, 1)) and
-        return scalars, so _get_path_geometry doesn't need to know which
-        was chosen.  Unknown values fall back to cubic with a warning.
-        """
-        if kind == "pchip":
-            return PchipInterpolator(s, values)
-        if kind != "cubic":
-            self._logwarn(
-                f"Unknown mpcc_{axis_label}_interpolator='{kind}', "
-                f"falling back to cubic"
-            )
-        return CubicSpline(s, values, bc_type=bc)
-
-    def _compute_arc_lengths(self):
-        """Compute cumulative arc-lengths and fit splines through the waypoints.
-
-        After this call:
-          self.arc_lengths    — cumulative arc-length at each waypoint
-          self.theta_total    — total path length
-          self._spl_x/y/z     — 1-D interpolator: arc_length -> position
-
-        The per-axis interpolator type is controlled by the ROS params
-        ``mpcc_x_interpolator`` / ``mpcc_y_interpolator`` / ``mpcc_z_interpolator``
-        (``"cubic"`` — default, C2 smooth not-a-knot CubicSpline; or
-        ``"pchip"`` — C1, monotone-preserving PchipInterpolator, which
-        suppresses the spurious oscillation CubicSpline produces through
-        sequences of near-collinear waypoints ended by a sharp direction
-        change).
-        """
-        self.arc_lengths = np.zeros(self.traj_len)
-        for i in range(1, self.traj_len):
-            self.arc_lengths[i] = self.arc_lengths[i - 1] + np.linalg.norm(
-                self.trajectory[i, :3] - self.trajectory[i - 1, :3]
-            )
-        self.theta_total = self.arc_lengths[-1]
-
-        s = self.arc_lengths
-        # "not-a-knot" gives smooth, non-zero tangents at the endpoints
-        # (unlike "clamped" which forces zero derivative).
-        # Falls back to "natural" for 2-point paths where "not-a-knot" needs >= 3.
-        bc = "not-a-knot" if self.traj_len >= 3 else "natural"
-        self._spl_x = self._build_axis_interpolator(s, self.trajectory[:, 0], bc, self._mpcc_x_interp, "x")
-        self._spl_y = self._build_axis_interpolator(s, self.trajectory[:, 1], bc, self._mpcc_y_interp, "y")
-        self._spl_z = self._build_axis_interpolator(s, self.trajectory[:, 2], bc, self._mpcc_z_interp, "z")
-        self._loginfo(
-            f"MPCC spline built: {self.traj_len} waypoints, "
-            f"theta_total={self.theta_total:.3f} m "
-            f"(interp: x={self._mpcc_x_interp}, y={self._mpcc_y_interp}, z={self._mpcc_z_interp})"
-        )
-        # Pre-evaluate the spline for faster runtime access
-        self.spl_eval_x = self._spl_x(np.linspace(0.0, self.theta_total, self.n_eval))
-        self.spl_eval_y = self._spl_y(np.linspace(0.0, self.theta_total, self.n_eval))
-        self.spl_eval_z = self._spl_z(np.linspace(0.0, self.theta_total, self.n_eval))
-
-    def _get_path_geometry(self, theta_query):
-        """Evaluate the cubic spline at an arc-length value.
-
-        Returns (p_ref, t_hat, theta_hat):
-          p_ref     — 3D position on the path
-          t_hat     — unit tangent (from spline first derivative, smooth)
-          theta_hat — clamped query value (linearization point)
-        """
-        theta_q = np.clip(theta_query, 0.0, self.theta_total)
-        p_ref = np.array([
-            float(self._spl_x(theta_q)),
-            float(self._spl_y(theta_q)),
-            float(self._spl_z(theta_q)),
-        ])
-        dp = np.array([
-            float(self._spl_x(theta_q, 1)),
-            float(self._spl_y(theta_q, 1)),
-            float(self._spl_z(theta_q, 1)),
-        ])
-        norm = np.linalg.norm(dp) + 1e-12
-        t_hat = dp / norm
-        return p_ref, t_hat, theta_q
-
-    def _project_onto_path(self, pos, theta_hint=None, window=None):
-        """Project a 3D position onto the cubic spline path, return arc-length.
-
-        Minimises the squared distance from *pos* to the spline curve within
-        [theta_hint - 0.5, theta_hint + window] (or the full path when no hint
-        is given).  A coarse sample sweep seeds a bounded scalar optimisation
-        so the result tracks the spline the vehicle is actually following,
-        not the piecewise-linear waypoint segments.
-        """
-        pos = np.asarray(pos, dtype=float)
-
-        if theta_hint is not None and window is not None:
-            # Symmetric window around theta_hint.  Previously
-            # [theta_hint, theta_hint + window] (forward-only), which
-            # meant the outer max(theta_proj, theta_old) ratchet was a
-            # no-op and the only projection guard was the window
-            # itself.  At 2 m wide that was enough to let
-            # minimize_scalar cross to a different spline branch on
-            # tight pivots, returning a theta up to ~1 m past the one
-            # the vehicle is actually following.  Symmetric keeps the
-            # search local to the current branch; the outer ratchet
-            # still filters sub-cm numerical wobble.
-            half = 0.5 * window
-            lo = max(theta_hint - half, 0.0)
-            hi = min(theta_hint + half, self.theta_total)
-        else:
-            lo, hi = 0.0, self.theta_total
-
-        if hi - lo < 1e-12:
-            return lo
-
-        def _dist_sq(theta):
-            dx = float(self._spl_x(theta)) - pos[0]
-            dy = float(self._spl_y(theta)) - pos[1]
-            dz = float(self._spl_z(theta)) - pos[2]
-            return dx * dx + dy * dy + dz * dz
-
-        result = minimize_scalar(
-            _dist_sq, bounds=(lo, hi), method="bounded",
-            options={"xatol": self.cfg["progress"]["projection"]["xatol"],
-                     "maxiter": self.cfg["progress"]["projection"]["maxiter"]},
-        )
-        return float(result.x)
-
-    # ---- debug helper --------------------------------------------------------
-
-    def compute_x_error_numpy(self, x, ref, terminal=True, t_hat=None, theta_hat=0.0):
-        """
-        NumPy mirror of x_error() for runtime debugging.
-
-        MPCC residual structure:
-          Stage:    [e_c_vec(3), e_l(1), v_theta(1), u_phys(6)] = 11
-          Terminal: [pos_error(3), q_att_error(4), vel_error(6)] = 13
-        """
-        ref = np.asarray(ref).flatten()
-        ref_pad = np.zeros(max(self.nmpc.N_PHYS_STATES, len(ref)))
-        ref_pad[: min(len(ref), self.nmpc.N_PHYS_STATES)] = ref[: self.nmpc.N_PHYS_STATES]
-
-        q1 = ref_pad[3:7].copy()
-        q1 = q1 / (np.linalg.norm(q1) + 1e-12)
-        q2 = np.array(x[3:7], dtype=float)
-        q2 = q2 / (np.linalg.norm(q2) + 1e-12)
-        q_conj = np.array([q2[0], -q2[1], -q2[2], -q2[3]])
-
-        q_err_w = (
-            q1[0] * q_conj[0]
-            - q1[1] * q_conj[1]
-            - q1[2] * q_conj[2]
-            - q1[3] * q_conj[3]
-        )
-        q_err_x = (
-            q1[0] * q_conj[1]
-            + q1[1] * q_conj[0]
-            + q1[2] * q_conj[3]
-            - q1[3] * q_conj[2]
-        )
-        q_err_y = (
-            q1[0] * q_conj[2]
-            - q1[1] * q_conj[3]
-            + q1[2] * q_conj[0]
-            + q1[3] * q_conj[1]
-        )
-        q_err_z = (
-            q1[0] * q_conj[3]
-            + q1[1] * q_conj[2]
-            - q1[2] * q_conj[1]
-            + q1[3] * q_conj[0]
-        )
-        if q_err_w < 0:
-            q_err_w, q_err_x, q_err_y, q_err_z = (
-                -q_err_w,
-                -q_err_x,
-                -q_err_y,
-                -q_err_z,
-            )
-        q_att_error = np.array(
-            [1.0 - q_err_w, q_err_x, q_err_y, q_err_z], dtype=float
-        )
-
-        pos_error = np.array(x[0:3], dtype=float) - ref_pad[0:3]
-        vel_error = np.array(x[7:13], dtype=float) - ref_pad[7:13]
-
-        # MPCC contour / lag errors (only meaningful when t_hat is provided)
-        if t_hat is not None:
-            theta_val = float(x[self.nmpc.N_PHYS_STATES]) if len(x) > self.nmpc.N_PHYS_STATES else 0.0
-            p_ref = ref_pad[:3]
-            path_pos = p_ref + t_hat * (theta_val - theta_hat)
-            pos_diff = np.array(x[:3], dtype=float) - path_pos
-            e_l_val = float(np.dot(pos_diff, t_hat))
-            e_c_vec = pos_diff - e_l_val * t_hat
-        else:
-            e_c_vec = np.zeros(3)
-            e_l_val = 0.0
-
-        result = {
-            "pos_error": pos_error,
-            "q_att_error": q_att_error,
-            "q_error_wxyz": np.array([q_err_w, q_err_x, q_err_y, q_err_z]),
-            "vel_error": vel_error,
-            "e_c_vec": e_c_vec,
-            "e_l": e_l_val,
-        }
-        return result
-
-    # ---- CSV trace -----------------------------------------------------------
-    # The CSV mirrors the print_reference_vs_state_debug payload but writes
-    # one row per control tick (instead of throttled rosout).  Use it to
-    # diff failing vs successful runs in pandas/matplotlib without parsing
-    # screen scroll-back.
-    _TRACE_HEADER = [
-        "t", "wall_time",
-        "status",
-        "x", "y", "z",
-        "qw", "qx", "qy", "qz", "yaw_deg",
-        "u", "v", "w", "p_ang", "q_ang", "r_ang",
-        "vbs", "lcg",
-        "stern", "rudder", "rpm1", "rpm2",
-        "theta", "v_theta",
-        "ref_x", "ref_y", "ref_z", "ref_yaw_deg",
-        "t_hat_x", "t_hat_y", "t_hat_z", "cos_align",
-        "e_c", "e_l", "e_sync", "yaw_err_deg",
-        "cmd_stern", "cmd_rudder", "cmd_rpm1", "cmd_rpm2",
-        "solve_time_s",
-        "depth_locked", "wall_locked",
-        "traj_idx", "traj_len",
-        # ---- Track-constraint diagnostics (added during phantom-violation
-        # investigation: with the local-tangent constraint, an on-path
-        # vehicle at non-zero (theta - theta_hat) on a curve registers a
-        # spurious cross-track error of O(curvature * (theta-theta_hat)^2).
-        # These columns let us compare what the constraint sees against
-        # the actual nearest-spline distance, and find which horizon
-        # stage is the worst offender.) ----
-        "e_c_local",                   # ||e_c|| using LOCAL tangent at p_ref[0] (= what the constraint sees, stage 0)
-        "path_dist_actual",            # min ||x[:3] - spline(s)|| via dense sweep (true cross-track)
-        "track_h_max", "track_h_stage",  # max h_track value across predicted horizon and which stage
-        "track_su_max", "track_su_stage",  # max upper-slack on track constraint across horizon and which stage
-        "theta_pred_minus_hat_max",    # max |solver_theta[k] - path_theta_hat[k]| across horizon (curvature-offset proxy)
-        "t_local_x", "t_local_y", "t_local_z",
-    ]
+            self._control_ref = ControlInput()
+            self._control_ref.vbs = ref[0, 13]
+            self._control_ref.lcg = ref[0, 14]
+            self._control_ref.thrustervertical = ref[0, 15]
+            self._control_ref.thrusterhorizontal = ref[0, 16]
+            self._control_ref.thrusterrpm1 = float(ref[0, 17])
+            self._control_ref.thrusterrpm2 = float(ref[0, 18])
 
     def _open_trace_csv(self, path):
-        """Open the CSV trace file, write the header, register cleanup.
-        
-        Failures here are non-fatal: we log and disable tracing rather
-        than aborting the whole node, so a bad path doesn't break the
-        controller.
-        """
+        """Open the trace CSV; failure only disables tracing."""
         try:
             abspath = os.path.abspath(os.path.expanduser(path))
             os.makedirs(os.path.dirname(abspath) or ".", exist_ok=True)
             self._trace_file = open(abspath, "w", newline="", buffering=1)
             self._trace_writer = csv.writer(self._trace_file)
-            self._trace_writer.writerow(self._TRACE_HEADER)
+            self._trace_writer.writerow(TRACE_HEADER)
             self._trace_t0 = time.time()
             atexit.register(self._close_trace_csv)
             self._loginfo(f"MPCC trace CSV opened: {abspath}")
@@ -837,838 +364,15 @@ class DiveControllerMPC(DiveControllerInterface):
         except Exception:
             pass
 
-    def _write_trace_row(self, x_current, mpc_solution, solver_status, solve_time):
-        """Write a single row to the trace CSV.  Silent on failure."""
-        try:
-            r = self.ref[0, :] if (self.ref is not None and self.ref.shape[0] > 0) else None
-            t_hat0 = self.path_t_hat[0] if self.path_t_hat is not None else (0.0, 0.0, 0.0)
-            # Trace cos_align mirrors the cost: t_hat (lookahead tangent) is
-            # what attitude/sync residuals use.  t_local0 is still
-            # materialised below for the track-constraint diagnostics.
-            t_local0 = (
-                self.path_t_local[0]
-                if getattr(self, "path_t_local", None) is not None
-                   and len(self.path_t_local) > 0
-                else t_hat0
-            )
-
-            yaw_cur = self._yaw_from_state_quat(x_current[3:7])
-            yaw_ref = self._yaw_from_state_quat(r[3:7]) if r is not None else float("nan")
-            yaw_err = np.arctan2(np.sin(yaw_cur - yaw_ref), np.cos(yaw_cur - yaw_ref)) \
-                if r is not None else float("nan")
-
-            q = x_current[3:7]
-            fwd_x = 1.0 - 2.0 * (q[2] ** 2 + q[3] ** 2)
-            fwd_y = 2.0 * (q[1] * q[2] + q[0] * q[3])
-            fwd_z = 2.0 * (q[1] * q[3] - q[0] * q[2])
-            cos_align = float(fwd_x * t_hat0[0] + fwd_y * t_hat0[1] + fwd_z * t_hat0[2])
-
-            if r is not None:
-                err = self.compute_x_error_numpy(
-                    x_current, r, terminal=False,
-                    t_hat=t_hat0, theta_hat=self.path_theta_hat[0],
-                )
-                e_c = float(np.linalg.norm(err["e_c_vec"]))
-                e_l = float(err["e_l"])
-            else:
-                e_c = float("nan")
-                e_l = float("nan")
-
-            if mpc_solution is not None:
-                v_theta_solver = float(mpc_solution[self.nmpc.N_PHYS_STATES + 1])
-                cmd_stern, cmd_rudder = self._map_actuator_commands(mpc_solution)
-                cmd_rpm1 = float(mpc_solution[17])
-                cmd_rpm2 = float(mpc_solution[18])
-            else:
-                v_theta_solver = float("nan")
-                cmd_stern = cmd_rudder = cmd_rpm1 = cmd_rpm2 = float("nan")
-
-            v_along = float(x_current[7]) * cos_align
-            e_sync = v_theta_solver - v_along
-
-            # ---- Track-constraint diagnostics ----
-            # t_local0 already assigned above (shared with cos_align).
-
-            # e_c_local at stage 0: what the constraint actually sees here.
-            if r is not None:
-                p_ref0 = np.asarray(r[:3], dtype=float)
-                t_loc0 = np.asarray(t_local0, dtype=float)
-                pos_diff0 = x_current[:3] - p_ref0
-                e_l_loc0 = float(np.dot(pos_diff0, t_loc0))
-                e_c_local_vec0 = pos_diff0 - e_l_loc0 * t_loc0
-                e_c_local0 = float(np.linalg.norm(e_c_local_vec0))
-            else:
-                e_c_local0 = float("nan")
-
-            # Actual nearest-spline distance: dense-sweep the pre-evaluated
-            # spline arrays.  Fast (numpy ufuncs over n_eval points) and
-            # exact to the sample resolution — way better than the linear
-            # tangent approximation when curvature matters.
-            try:
-                if (
-                    getattr(self, "spl_eval_x", None) is not None
-                    and self.spl_eval_x.size > 0
-                ):
-                    dx = self.spl_eval_x - x_current[0]
-                    dy = self.spl_eval_y - x_current[1]
-                    dz = self.spl_eval_z - x_current[2]
-                    d2 = dx * dx + dy * dy + dz * dz
-                    path_dist_actual = float(np.sqrt(d2.min()))
-                else:
-                    path_dist_actual = float("nan")
-            except Exception:
-                path_dist_actual = float("nan")
-
-            # Per-stage h_track and slack across the predicted horizon.
-            # h_track is recomputed in numpy from the solver's predicted
-            # state at each stage and the LOCAL tangent we sent into the
-            # parameter vector.  su[7] is the upper-slack on the track
-            # constraint (idxsbx has 4 entries; idxsh entry 3 is the
-            # 4th h-constraint, so slack index = 4 + 3 = 7).
-            track_h_max = float("nan")
-            track_h_stage = -1
-            track_su_max = float("nan")
-            track_su_stage = -1
-            theta_pred_minus_hat_max = float("nan")
-            try:
-                h_max = -np.inf
-                h_arg = -1
-                su_max = -np.inf
-                su_arg = -1
-                dt_max = 0.0
-                for k in range(self.N_horizon + 1):
-                    xk = self.ocp_solver.get(k, "x")
-                    p_ref_k = (
-                        self.ref[k, :3] if k < self.ref.shape[0] else self.ref[-1, :3]
-                    )
-                    t_loc_k = (
-                        self.path_t_local[k] if k < self.N_horizon else self._terminal_t_local
-                    )
-                    diff_k = xk[:3] - np.asarray(p_ref_k, dtype=float)
-                    e_l_k = float(np.dot(diff_k, t_loc_k))
-                    e_c_k = diff_k - e_l_k * t_loc_k
-                    h_k = float(np.dot(e_c_k, e_c_k))
-                    if h_k > h_max:
-                        h_max = h_k
-                        h_arg = k
-
-                    theta_hat_k = (
-                        self.path_theta_hat[k]
-                        if k < self.N_horizon
-                        else self.path_theta_hat[-1]
-                    )
-                    dt_k = abs(float(xk[self.nmpc.N_PHYS_STATES]) - float(theta_hat_k))
-                    if dt_k > dt_max:
-                        dt_max = dt_k
-
-                    # acados slack vectors per stage: layout [sbx | sh].
-                    # idxsbx = [0,1,2,3] (4 entries) → sh entries start at index 4.
-                    # idxsh entry 3 is the track constraint → su index = 4 + 3 = 7.
-                    try:
-                        su_k = self.ocp_solver.get(k, "su")
-                        if su_k is not None and len(su_k) > 7:
-                            sk = float(su_k[7])
-                            if sk > su_max:
-                                su_max = sk
-                                su_arg = k
-                    except Exception:
-                        pass
-
-                if h_max > -np.inf:
-                    track_h_max = h_max
-                    track_h_stage = h_arg
-                if su_max > -np.inf:
-                    track_su_max = su_max
-                    track_su_stage = su_arg
-                theta_pred_minus_hat_max = dt_max
-            except Exception:
-                pass
-
-            now = time.time()
-            t_rel = now - self._trace_t0 if self._trace_t0 is not None else 0.0
-            status_str = self._acados_status.get(solver_status, f"UNKNOWN({solver_status})") \
-                if solver_status is not None else "n/a"
-
-            self._trace_writer.writerow([
-                f"{t_rel:.4f}", f"{now:.4f}",
-                status_str,
-                f"{x_current[0]:.4f}", f"{x_current[1]:.4f}", f"{x_current[2]:.4f}",
-                f"{q[0]:.6f}", f"{q[1]:.6f}", f"{q[2]:.6f}", f"{q[3]:.6f}",
-                f"{np.rad2deg(yaw_cur):.3f}",
-                f"{x_current[7]:.4f}", f"{x_current[8]:.4f}", f"{x_current[9]:.4f}",
-                f"{x_current[10]:.4f}", f"{x_current[11]:.4f}", f"{x_current[12]:.4f}",
-                f"{x_current[13]:.3f}", f"{x_current[14]:.3f}",
-                f"{x_current[15]:.4f}", f"{x_current[16]:.4f}",
-                f"{x_current[17]:.1f}", f"{x_current[18]:.1f}",
-                f"{self.theta:.4f}", f"{self.v_theta:.4f}",
-                f"{r[0]:.4f}" if r is not None else "nan",
-                f"{r[1]:.4f}" if r is not None else "nan",
-                f"{r[2]:.4f}" if r is not None else "nan",
-                f"{np.rad2deg(yaw_ref):.3f}" if r is not None else "nan",
-                f"{t_hat0[0]:+.4f}", f"{t_hat0[1]:+.4f}", f"{t_hat0[2]:+.4f}",
-                f"{cos_align:+.4f}",
-                f"{e_c:.4f}", f"{e_l:+.4f}", f"{e_sync:+.4f}",
-                f"{np.rad2deg(yaw_err):+.3f}" if r is not None else "nan",
-                f"{cmd_stern:+.4f}", f"{cmd_rudder:+.4f}",
-                f"{cmd_rpm1:+.1f}", f"{cmd_rpm2:+.1f}",
-                f"{solve_time:.5f}",
-                int(getattr(self, "_depth_locked", False)),
-                int(getattr(self, "_wall_locked", False)),
-                int(getattr(self, "traj_index", -1)),
-                int(getattr(self, "traj_len", -1)),
-                f"{e_c_local0:.4f}",
-                f"{path_dist_actual:.4f}",
-                f"{track_h_max:.6f}", int(track_h_stage),
-                f"{track_su_max:.6f}", int(track_su_stage),
-                f"{theta_pred_minus_hat_max:.4f}",
-                f"{t_local0[0]:+.4f}", f"{t_local0[1]:+.4f}", f"{t_local0[2]:+.4f}",
-            ])
-        except Exception as exc:
-            # Don't take the controller down for a logging glitch — and
-            # don't spam either: disable tracing on first failure.
-            self._logwarn(f"trace CSV write failed, disabling trace: {exc}")
-            self._close_trace_csv()
-            self._trace_writer = None
-
-    def print_reference_vs_state_debug(self, x_current, mpc_solution=None, solver_status=None):
-        """Log MPCC reference vs state for debugging.
-
-        Prints enough state to diagnose which SQP basin the solver is in
-        on hard trajectories (tight k-turns, sharp reversals): heading
-        error, along-tangent alignment (cos_align), e_sync, surge, RPM,
-        solver status, and — crucially — the path tangent that the cost
-        was linearised against (``t_hat[0]``).  If two failing runs
-        diverge because the solver commits to different directions at a
-        pivot, that shows up as different ``t_hat`` / ``cos_align`` /
-        ``e_sync`` values at the first few ticks across the pivot.
-        """
-        if self.ref is None or self.ref.shape[0] == 0:
-            self._loginfo("REF_STATE_DBG: no reference set")
-            return
-
-        r = self.ref[0, :]
-        yaw_ref = self._yaw_from_state_quat(r[3:7])
-        yaw_cur = self._yaw_from_state_quat(x_current[3:7])
-        yaw_err = np.arctan2(
-            np.sin(yaw_cur - yaw_ref), np.cos(yaw_cur - yaw_ref)
-        )
-
-        t_hat0 = self.path_t_hat[0]
-        err = self.compute_x_error_numpy(
-            x_current, r, terminal=False,
-            t_hat=t_hat0, theta_hat=self.path_theta_hat[0],
-        )
-
-        q = x_current[3:7]
-        fwd_x = 1.0 - 2.0 * (q[2] ** 2 + q[3] ** 2)
-        fwd_y = 2.0 * (q[1] * q[2] + q[0] * q[3])
-        fwd_z = 2.0 * (q[1] * q[3] - q[0] * q[2])
-        cos_align = float(fwd_x * t_hat0[0] + fwd_y * t_hat0[1] + fwd_z * t_hat0[2])
-        v_theta_solver = (
-            float(mpc_solution[self.nmpc.N_PHYS_STATES + 1])
-            if mpc_solution is not None else float("nan")
-        )
-        v_along = float(x_current[7]) * cos_align
-        e_sync = v_theta_solver - v_along
-
-        status_str = (
-            self._acados_status.get(solver_status, f"UNKNOWN({solver_status})")
-            if solver_status is not None else "n/a"
-        )
-
-        lines = [
-            "========== MPCC DEBUG ==========",
-            f"  theta: {self.theta:.3f}/{self.theta_total:.3f}  traj_idx: {self.traj_index}/{self.traj_len}",
-            f"  REF  pos=({r[0]:.3f}, {r[1]:.3f}, {r[2]:.3f})  yaw={np.rad2deg(yaw_ref):.1f} deg",
-            f"  STATE pos=({x_current[0]:.3f}, {x_current[1]:.3f}, {x_current[2]:.3f})  yaw={np.rad2deg(yaw_cur):.1f} deg",
-            f"  vel   u,v,w=({x_current[7]:.3f}, {x_current[8]:.3f}, {x_current[9]:.3f})",
-            f"  act   stern={x_current[15]:.3f}  rudder={x_current[16]:.3f}  "
-            f"rpm=({x_current[17]:.0f}, {x_current[18]:.0f})",
-            f"  t_hat=({t_hat0[0]:+.3f}, {t_hat0[1]:+.3f}, {t_hat0[2]:+.3f})  "
-            f"cos_align={cos_align:+.3f}",
-            f"  MPCC  e_c={np.linalg.norm(err['e_c_vec']):.4f}  e_l={err['e_l']:+.4f}  "
-            f"e_sync={e_sync:+.4f}  yaw_err={np.rad2deg(yaw_err):+.1f} deg",
-        ]
-        if mpc_solution is not None:
-            cmd_stern, cmd_rudder = self._map_actuator_commands(mpc_solution)
-            lines.append(
-                f"  cmd   stern={cmd_stern:+.4f}  rudder={cmd_rudder:+.4f}  "
-                f"rpm=({mpc_solution[17]:+.0f}, {mpc_solution[18]:+.0f})"
-            )
-        self._loginfo("\n".join(lines))
-
-    def get_reference(self):
-        # TODO: refactor this if-statement as function.
-        if self.ref_is_traj and not self._initialized:
-            self.trajectory = self._dive_sub.get_path()
-
-            if self.trajectory is None:
-                self._loginfo_once("No trajectory received")
-                return False
-            else:
-                self.trajectory = np.array(
-                    self.trajectory
-                )  # Convert/make sure it is a numpy array
-                if self.convert_trajectory_to_frd:
-                    self.trajectory = self.convert_traj_flu_to_frd(self.trajectory)
-
-            self._loginfo("get ref")
-
-            # Declare duration of sim.
-            self._loginfo(f"trajectory: {self.trajectory}")
-            self.traj_len = self.trajectory.shape[0]
-
-            # Pad trajectory to N_PHYS_STATES columns if the CSV has fewer
-            n_phys = self.nmpc.N_PHYS_STATES  # 19
-            if self.trajectory.shape[1] < n_phys:
-                pad = np.zeros((self.traj_len, n_phys - self.trajectory.shape[1]))
-                self.trajectory = np.concatenate((self.trajectory, pad), axis=1)
-
-            # Insert theta column (index 19) and control ref columns (7)
-            theta_col = np.zeros((self.traj_len, 1))
-            Uref = np.zeros((self.traj_len, self.nu))  # 7 columns
-            self.trajectory = np.concatenate(
-                (self.trajectory, theta_col, Uref), axis=1
-            )
-
-            self._goal_pos = self.trajectory[-1, :3].copy()
-            self._completion_debounce_count = 0
-
-            # Compute arc-lengths for MPCC path parameterization
-            self._compute_arc_lengths()
-
-        elif not self.ref_is_traj:
-            if not self._dive_sub.has_waypoint():
-                self._loginfo(f"No waypoint available")
-                return False
-
-            # Get Waypoint information
-            waypoint_in_mocap = self._dive_sub.get_waypoint()
-
-            # FIXME: This might be useless.
-            if waypoint_in_mocap is None:
-                self._loginfo(f"waypoint_in_mocap is None")
-                return False
-
-            self.waypoint = self.convert_wp_to_odometry(waypoint_in_mocap)
-
-            self.wp_array = self.get_wp_array(self.waypoint)
-
-            # Store waypoint position for the braking constraint
-            self._goal_pos = np.array([
-                self.waypoint.pose.pose.position.x,
-                self.waypoint.pose.pose.position.y,
-                self.waypoint.pose.pose.position.z,
-            ])
-
-        return True
-
-    def convert_traj_flu_to_frd(self, trajectory):
-        """
-        Convert trajectory states from FLU to FRD conventions.
-        Expected columns:
-        [x, y, z, qw, qx, qy, qz, u, v, w, p, q, r, ...]
-        """
-        traj_frd = np.array(trajectory, copy=True)
-
-        # Quaternion conversion.
-        for i in range(traj_frd.shape[0]):
-            quat_frd = self.quat_flu_to_frd(traj_frd[i, 3:7])
-            traj_frd[i, 3:7] = quat_frd
-
-        # Body velocity/sign conversion, matching convert_flu_to_frd().
-        traj_frd[:, 8] *= -1.0  # v
-        traj_frd[:, 9] *= -1.0  # w
-        traj_frd[:, 11] *= -1.0  # q
-        traj_frd[:, 12] *= -1.0  # r
-
-        return traj_frd
-
-    def convert_flu_to_frd(self, flu_msg, convert_state=True):
-        """
-        If convert_state, it converts an odometry message from FLU to FRD
-
-        """
-        frd_odometry = Odometry()
-        frd_odometry.header.frame_id = flu_msg.header.frame_id
-        frd_odometry.header.stamp = flu_msg.header.stamp
-        if convert_state:
-            frd_odometry.pose.pose.position.x = flu_msg.pose.pose.position.x
-            frd_odometry.pose.pose.position.y = flu_msg.pose.pose.position.y
-            frd_odometry.pose.pose.position.z = flu_msg.pose.pose.position.z
-            quat = self.quat_flu_to_frd(
-                [
-                    flu_msg.pose.pose.orientation.w,
-                    flu_msg.pose.pose.orientation.x,
-                    flu_msg.pose.pose.orientation.y,
-                    flu_msg.pose.pose.orientation.z,
-                ]
-            )
-            frd_odometry.pose.pose.orientation.x = quat[1]
-            frd_odometry.pose.pose.orientation.y = quat[2]
-            frd_odometry.pose.pose.orientation.z = quat[3]
-            frd_odometry.pose.pose.orientation.w = quat[0]
-
-            frd_odometry.twist.twist.linear.x = flu_msg.twist.twist.linear.x
-            frd_odometry.twist.twist.linear.y = -flu_msg.twist.twist.linear.y
-            frd_odometry.twist.twist.linear.z = -flu_msg.twist.twist.linear.z
-            frd_odometry.twist.twist.angular.x = flu_msg.twist.twist.angular.x
-            frd_odometry.twist.twist.angular.y = -flu_msg.twist.twist.angular.y
-            frd_odometry.twist.twist.angular.z = -flu_msg.twist.twist.angular.z
-
-        else:
-            frd_odometry = flu_msg
-
-        return frd_odometry
-
-    def quat_flu_to_frd(self, q_flu):
-        """
-        quat_flu = [q0, q1, q2, q3], with q0 the scalar part
-        """
-        quat_flu = np.array([q_flu[1], q_flu[2], q_flu[3], q_flu[0]])
-
-        rot = R.from_euler("x", 180, degrees=True)
-        r_flu = R.from_quat(
-            quat_flu
-        )  # Convert ENU quaternion to rotation object, assumes scalar last
-        r_frd = r_flu.as_matrix() @ rot.as_matrix()
-        quat_frd = R.from_matrix(
-            r_frd
-        ).as_quat()  # Convert back to quaternion with scalar last
-        quat_frd_right_order = np.array(
-            [
-                quat_frd[3],  # w
-                quat_frd[0],  # x
-                quat_frd[1],  # y
-                quat_frd[2],  # z
-            ]
-        )
-        return quat_frd_right_order
-
-    def convert_wp_to_odometry(self, wp_msg):
-        """
-        Returns waypoint as Odometry
-        """
-        odom_wp = Odometry()
-
-        if isinstance(wp_msg, PoseStamped):
-            odom_wp.header.frame_id = wp_msg.header.frame_id
-            odom_wp.header.stamp = wp_msg.header.stamp
-
-            odom_wp.pose.pose = wp_msg.pose
-
-        elif isinstance(wp_msg, Pose):
-            odom_wp.header.frame_id = "/mocap"
-            odom_wp.header.stamp = self._node.get_clock().now().to_msg()
-            odom_wp.pose.pose.position = wp_msg.position
-            odom_wp.pose.pose.orientation = wp_msg.orientation
-
-        elif isinstance(wp_msg, Odometry):
-            odom_wp = wp_msg
-
-        else:
-            return None
-
-        return odom_wp
-
-    def get_state_array(self, state_msg, control_msg, is_init_state=False, is_trajectory=False):
-        """
-        Build the augmented state vector x (20 elements):
-          x[0:13]  = physical states (pos, quat, vel)
-          x[13:19] = actuator states (VBS, LCG, stern, rudder, rpm1, rpm2)
-          x[19]    = theta (MPCC arc-length progress)
-        """
-        x = np.zeros(self.nx)  # 20
-
-        x[0] = state_msg.pose.pose.position.x
-        x[1] = state_msg.pose.pose.position.y
-        x[2] = state_msg.pose.pose.position.z
-        x[3:7] = [
-            state_msg.pose.pose.orientation.w,
-            state_msg.pose.pose.orientation.x,
-            state_msg.pose.pose.orientation.y,
-            state_msg.pose.pose.orientation.z,
-        ]
-        x[7] = state_msg.twist.twist.linear.x
-        x[8] = state_msg.twist.twist.linear.y
-        x[9] = state_msg.twist.twist.linear.z
-        x[10] = state_msg.twist.twist.angular.x
-        x[11] = state_msg.twist.twist.angular.y
-        x[12] = state_msg.twist.twist.angular.z
-        # Feedback in model convention (platform signs vbs_feedback / lcg_feedback).
-        x[13] = self._signs.vbs_fb(control_msg["vbs"])
-        x[14] = self._signs.lcg_fb(control_msg["lcg"])
-
-        # Thrust vectoring and RPM states come from internal estimators, not topic
-        # echoes, so they are always consistent with the model's own integration.
-        x[15] = self.a_hat_stern
-        x[16] = self.a_hat_rudder
-        x[17] = self.rpm_hat_1
-        x[18] = self.rpm_hat_2
-        x[19] = self.theta
-        x[20] = self.v_theta    # we need this in the OCP for the MPCC and the dynamics.
-
-        if is_init_state and not is_trajectory:
-            x[17] = 1e-6
-            x[18] = 1e-6
-
-        return x
-
-    def get_wp_array(self, waypoint):
-
-        ref = np.zeros(self.nx + self.nu)  # 27
-
-        ref[0] = waypoint.pose.pose.position.x
-        ref[1] = waypoint.pose.pose.position.y
-        ref[2] = waypoint.pose.pose.position.z
-        ref[3] = waypoint.pose.pose.orientation.w
-        ref[4] = waypoint.pose.pose.orientation.x
-        ref[5] = waypoint.pose.pose.orientation.y
-        ref[6] = waypoint.pose.pose.orientation.z
-
-        ref[7] = 0.2  # nominal cruise speed (for terminal cost)
-
-        ref[13] = 50  # VBS neutral
-        ref[14] = 50  # LCG neutral
-        # ref[19] = theta_ref  (0 — set by the controller)
-        # ref[20:27] = control rate refs (all zero)
-
-        return ref
-
-    def initialize_mpc(self):
-        """
-        Seed the solver with an initial guess.
-
-        Position is linearly interpolated toward the first target.  Theta is
-        linearly interpolated from the current projection to the path end.
-        """
-        # Clear stale internal state (multipliers, QP iterate) from any
-        # previous run.  Without this, SQP_RTI can fail immediately on
-        # restart because the cached iterate is far from the new initial state.
-        try:
-            self.ocp_solver.reset()
-        except Exception:
-            pass
-
-        self._depth_locked = False
-        self._wall_locked = False
-
-        x0 = self.get_state_array(
-            self._current_state,
-            self._current_control,
-            is_init_state=not self._initialized,
-            is_trajectory=self.ref_is_traj,
-        )
-
-        target_pos = None
-        if self.ref_is_traj and self.trajectory is not None:
-            target_pos = self.trajectory[0, :3]
-        elif not self.ref_is_traj and hasattr(self, "wp_array"):
-            target_pos = self.wp_array[:3]
-
-        cfg = self.cfg
-        v_init = cfg["init"]["v_theta"]
-        rpm_warm = cfg["init"]["rpm_warm"]
-        self.rpm_hat_1 = rpm_warm
-        self.rpm_hat_2 = rpm_warm
-
-        # Project theta to the vehicle's actual position on the path so the
-        # warm-start is consistent with where the vehicle already is, rather
-        # than starting at theta=0 which may be behind the vehicle.
-        if self.ref_is_traj and self.theta_total > 0:
-            self.theta = self._project_onto_path(x0[:3])
-            self.theta = np.clip(self.theta, 0.0, self.theta_total)
-            self._loginfo(f"Init theta projected to {self.theta:.3f}/{self.theta_total:.3f}")
-
-        for stage in range(self.N_horizon + 1):
-            x_init = x0.copy()
-            if target_pos is not None:
-                t = stage / self.N_horizon
-                x_init[:3] = x0[:3] + t * (target_pos - x0[:3])
-            x_init[17] = rpm_warm
-            x_init[18] = rpm_warm
-            x_init[19] = min(
-                self.theta + stage * self._dt * v_init,
-                self.theta_total,
-            )
-            x_init[20] = v_init
-            self.ocp_solver.set(stage, "x", x_init)
-
-        u_init = np.zeros(self.nu)
-        u_init[6] = cfg["init"]["delta_v_theta"]  # > 0 so SQP_RTI sees the progress reward
-        for stage in range(self.N_horizon):
-            self.ocp_solver.set(stage, "u", u_init)
-
-        # Run a few warm-up solves so SQP_RTI can converge the internal
-        # iterate before the first real control step.  This prevents the
-        # "crash on first solve" problem with cold starts.
-        self.ocp_solver.set(0, "lbx", x0)
-        self.ocp_solver.set(0, "ubx", x0)
-        self.get_current_ref_array()
-        self._set_stage_params_and_yref()
-        # The warm-up uses the last stage's reference for the terminal stage.
-        self.ocp_solver.set(self.N_horizon, "p", self._terminal_params(self.ref[-1, :]))
-        yref_e = np.zeros(self.nmpc.n_terminal_cost)
-        yref_e[4] = cfg["progress"]["terminal_v_theta"]
-        self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
-
-        for i in range(cfg["init"]["warmup_solves"]):
-            status = self.ocp_solver.solve()
-            if status == 0:
-                break
-        self._loginfo(f"MPC warm-up: {i+1} solves, final status={status}")
-
-        self._initialized = True
-
-    def get_current_ref_array(self):
-        """
-        MPCC reference: compute per-stage path geometry (p_ref, t_hat, theta_hat)
-        by manually propagating theta forward through the horizon using v_theta
-        from the previous solve, then evaluating the cubic spline at each stage.
-
-        For waypoint mode, the path is a straight line from the current
-        position to the waypoint (no spline).
-        """
-        q_current_wxyz = np.array(
-            [
-                self._current_state.pose.pose.orientation.w,
-                self._current_state.pose.pose.orientation.x,
-                self._current_state.pose.pose.orientation.y,
-                self._current_state.pose.pose.orientation.z,
-            ]
-        )
-
-        if self.ref_is_traj:
-            x_pos = self._current_state.pose.pose.position.x
-            y_pos = self._current_state.pose.pose.position.y
-            z_pos = self._current_state.pose.pose.position.z
-
-            # ---- Linearisation points theta_hat per stage ----
-            # Propagated from the current theta at the progress target (capped
-            # by the surge limit), independent of the solver's v_theta, so the
-            # horizon always covers about v_target * horizon of path, and
-            # clamped at the path end.
-            cfg = self.cfg
-            theta_i = self.theta
-            N_half = self.N_horizon // 2
-            v_theta_max = cfg["bounds"]["surge"][1]
-            v_lookahead = min(self._v_target, v_theta_max)
-            v_near = v_lookahead
-            v_far  = v_lookahead
-            for stage in range(self.N_horizon):
-                v_stage = v_near if stage < N_half else v_far
-                theta_i = min(theta_i + v_stage * self._dt, self.theta_total)
-                self.path_theta_hat[stage] = theta_i
-
-            # ---- Reference per stage ----
-            # p_ref and the local tangent at theta_hat; the cost tangent t_hat is
-            # taken `lookahead_tangent.distance` further on, unless that tangent
-            # points backwards relative to the local one (sharp reversal) or the
-            # add-on is off. The track constraint always uses the local tangent.
-            la = cfg["addons"]["lookahead_tangent"]
-            heading_offset = la["distance"]
-            self.ref = np.zeros((self.N_horizon, self.nx + self.nu))
-            for stage in range(self.N_horizon):
-                p_ref, t_local, _ = self._get_path_geometry(self.path_theta_hat[stage])
-                if la["enabled"]:
-                    theta_ahead = min(self.path_theta_hat[stage] + heading_offset, self.theta_total)
-                    _, t_ahead, _ = self._get_path_geometry(theta_ahead)
-                    t_hat = t_ahead if np.dot(t_local, t_ahead) > 0.0 else t_local
-                else:
-                    t_hat = t_local
-
-                self.ref[stage, :3] = p_ref
-                self.path_t_hat[stage] = t_hat
-                self.path_t_local[stage] = t_local
-
-                # Reference quaternion from t_hat: published for display only,
-                # the cost uses p_ref and t_hat.
-                yaw = np.arctan2(t_hat[1], t_hat[0])
-                pitch = -np.arcsin(np.clip(t_hat[2], -1.0, 1.0))
-                cy, sy = np.cos(yaw / 2), np.sin(yaw / 2)
-                cp, sp = np.cos(pitch / 2), np.sin(pitch / 2)
-                self.ref[stage, 3] = cy * cp       # qw
-                self.ref[stage, 4] = -sy * sp      # qx
-                self.ref[stage, 5] = cy * sp       # qy
-                self.ref[stage, 6] = sy * cp       # qz
-
-            # Terminal reference: one step beyond the last theta_hat (clamped).
-            theta_terminal = min(
-                self.path_theta_hat[-1] + v_far * self._dt,
-                self.theta_total,
-            )
-            p_term, t_term_local, _ = self._get_path_geometry(theta_terminal)
-            if la["enabled"]:
-                theta_term_ahead = min(theta_terminal + heading_offset, self.theta_total)
-                _, t_term_ahead, _ = self._get_path_geometry(theta_term_ahead)
-                t_term = t_term_ahead if np.dot(t_term_local, t_term_ahead) > 0.0 else t_term_local
-            else:
-                t_term = t_term_local
-            self._terminal_t_local = t_term_local
-
-            self._terminal_ref = np.zeros(self.nx + self.nu)
-            self._terminal_ref[:3] = p_term
-
-            yaw_t = np.arctan2(t_term[1], t_term[0])
-            pitch_t = -np.arcsin(np.clip(t_term[2], -1.0, 1.0))
-           
-            cy_t, sy_t = np.cos(yaw_t / 2), np.sin(yaw_t / 2)
-            cp_t, sp_t = np.cos(pitch_t / 2), np.sin(pitch_t / 2)
-            self._terminal_ref[3] = cy_t * cp_t
-            self._terminal_ref[4] = -sy_t * sp_t
-            self._terminal_ref[5] = cy_t * sp_t
-            self._terminal_ref[6] = sy_t * cp_t
-
-            self._enforce_reference_quaternion_continuity(q_current_wxyz)
-
-            self._update_goal_pos_from_arc_length(
-                np.array([x_pos, y_pos, z_pos])
-            )
-
-            # Update traj_index for progress reporting (not used by MPCC cost)
-            if self.arc_lengths is not None and self.theta_total > 0:
-                self.traj_index = int(
-                    np.searchsorted(self.arc_lengths, self.theta, side="right") - 1
-                )
-                self.traj_index = np.clip(self.traj_index, 0, self.traj_len - 1)
-            return
-
-        # TODO: This can be removed since we don't have a waypoint mode anymore. 
-        # Same with the ref_is_traj flag and eveyrthing else related to the wp mode.
-        # Maybe add again later if needed.
-        else:  # waypoint mode
-            self.ref = np.zeros((self.N_horizon, self.nx + self.nu))
-            self.ref[:, :] = self.wp_array
-
-            x_pos = self._current_state.pose.pose.position.x
-            y_pos = self._current_state.pose.pose.position.y
-            z_pos = self._current_state.pose.pose.position.z
-            wp_pos = self.wp_array[:3]
-            diff = wp_pos - np.array([x_pos, y_pos, z_pos])
-            norm = np.linalg.norm(diff) + 1e-8
-            t_hat = diff / norm
-            self.path_t_hat[:] = t_hat
-            self.path_t_local[:] = t_hat       # straight-line: local == lookahead
-            self._terminal_t_local = t_hat
-            self.path_theta_hat[:] = 0.0
-            self.theta_total = norm
-
-            self._terminal_ref = self.wp_array.copy()
-            self._terminal_ref[7:13] = 0.0
-            self._enforce_reference_quaternion_continuity(q_current_wxyz)
-            return
-
-    def _update_goal_pos_from_arc_length(self, p_current):
-        """Set _goal_pos so the OCP speed funnel sees remaining *path* distance.
-
-        The OCP braking constraint computes Euclidean distance from the
-        predicted state to _goal_pos.  For curved trajectories the straight-
-        line shortcut to the final waypoint can be much shorter than the
-        actual remaining path, causing the vehicle to brake prematurely.
-
-        Fix: place _goal_pos along the line from p_current toward the final
-        waypoint, but at a distance equal to the remaining arc length (from
-        the MPCC progress variable theta).
-        """
-        final_pos = self.trajectory[-1, :3]
-        euclidean = np.linalg.norm(p_current - final_pos)
-        arc = max(self.theta_total - self.theta, 0.0)
-
-        if arc > euclidean and euclidean > 1e-3:
-            direction = (final_pos - p_current) / euclidean
-            self._goal_pos = p_current + direction * arc
-        else:
-            self._goal_pos = final_pos.copy()
-
-    def _enforce_reference_quaternion_continuity(self, q_current_wxyz):
-        """Flip reference quaternions so they stay in the same hemisphere as the current state."""
-        if self.ref is None or self.ref.shape[0] == 0:
-            return
-
-        prev_q = self._normalize_quat_wxyz(q_current_wxyz)
-        for i in range(self.ref.shape[0]):
-            q_i = self._align_quat_hemisphere(self.ref[i, 3:7], prev_q)
-            self.ref[i, 3:7] = q_i
-            prev_q = q_i
-
-    @staticmethod
-    def _normalize_quat_wxyz(q):
-        n = np.linalg.norm(q)
-        if n < 1e-9:
-            return np.array([1.0, 0.0, 0.0, 0.0])
-        return q / n
-
-    def _align_quat_hemisphere(self, q_wxyz, q_ref_wxyz):
-        q = self._normalize_quat_wxyz(q_wxyz)
-        q_ref = self._normalize_quat_wxyz(q_ref_wxyz)
-        return -q if np.dot(q, q_ref) < 0.0 else q
-
-
-    def set_publishers(self, mpc_solution):
-        """Publish actuator commands and update convenience topics."""
-        u_vbs = mpc_solution[13]
-        u_lcg = mpc_solution[14]
-        u_stern, u_rudder = self._map_actuator_commands(mpc_solution)
-        
-        # Safety measure to really never exceed the RPM limits because we have an internal rpm state estimator
-        rpm_lo, rpm_hi = self.cfg["bounds"]["rpm"]
-        u_rpm1 = np.clip(mpc_solution[17], rpm_lo, rpm_hi)
-        u_rpm2 = np.clip(mpc_solution[18], rpm_lo, rpm_hi)
-
-        # Platform signs; ControlInput below stays in model convention.
-        self._dive_pub.set_vbs(self._signs.vbs_cmd(u_vbs))
-        self._dive_pub.set_lcg(self._signs.lcg_cmd(u_lcg))
-        self._dive_pub.set_thrust_vector(u_rudder, u_stern)
-        self._dive_pub.set_rpm(self._signs.rpm1(u_rpm1), self._signs.rpm2(u_rpm2))
-
-        self._input = ControlInput()
-        self._input.vbs = u_vbs
-        self._input.lcg = u_lcg
-        self._input.thrustervertical = u_stern
-        self._input.thrusterhorizontal = u_rudder
-        self._input.thrusterrpm1 = float(u_rpm1)
-        self._input.thrusterrpm2 = float(u_rpm2)
-
-        if self.ref is not None:
-            self._ref = Odometry()
-            self._ref.pose.pose.position.x = self.ref[0, 0]
-            self._ref.pose.pose.position.y = self.ref[0, 1]
-            self._ref.pose.pose.position.z = self.ref[0, 2]
-            self._ref.pose.pose.orientation.w = self.ref[0, 3]
-            self._ref.pose.pose.orientation.x = self.ref[0, 4]
-            self._ref.pose.pose.orientation.y = self.ref[0, 5]
-            self._ref.pose.pose.orientation.z = self.ref[0, 6]
-            self._ref.twist.twist.linear.x = self.ref[0, 7]
-            self._ref.twist.twist.linear.y = self.ref[0, 8]
-            self._ref.twist.twist.linear.z = self.ref[0, 9]
-            self._ref.twist.twist.angular.x = self.ref[0, 10]
-            self._ref.twist.twist.angular.y = self.ref[0, 11]
-            self._ref.twist.twist.angular.z = self.ref[0, 12]
-
-            self._control_ref = ControlInput()
-            self._control_ref.vbs = self.ref[0, 13]
-            self._control_ref.lcg = self.ref[0, 14]
-            self._control_ref.thrustervertical = self.ref[0, 15]
-            self._control_ref.thrusterhorizontal = self.ref[0, 16]
-            self._control_ref.thrusterrpm1 = float(self.ref[0, 17])
-            self._control_ref.thrusterrpm2 = float(self.ref[0, 18])
-
     def get_mpc_pred(self):
-        """
-        Get method for the MPC predictions
-        """
-        return self.pred_mpc
+        return self.ctrl.pred_mpc
 
     def get_mpc_path_ref(self):
-        return self.ref
-    
-    def get_spline_traj(self):
-        if self.spl_eval_x is None or self.spl_eval_y is None or self.spl_eval_z is None:
-            return None
-        pos_spline = np.column_stack((self.spl_eval_x, self.spl_eval_y, self.spl_eval_z))
-        quat_spline = np.zeros((self.n_eval, 4))
-        for i in range(self.n_eval):
-            quat_spline[i, :] = R.from_euler('xyz', [0, 0, 0]).as_quat()
-        spline = np.column_stack((pos_spline, quat_spline))
-        return spline
+        return self.ctrl.ref
 
+    def get_spline_traj(self):
+        pos_spline = self.ctrl.spline_points()
+        if pos_spline is None:
+            return None
+        quat_spline = np.tile(R.from_euler("xyz", [0, 0, 0]).as_quat(), (len(pos_spline), 1))
+        return np.column_stack((pos_spline, quat_spline))
