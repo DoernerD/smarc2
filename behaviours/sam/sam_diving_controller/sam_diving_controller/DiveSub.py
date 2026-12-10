@@ -62,8 +62,13 @@ class DiveSub():
         tf_suffix = self._node.get_parameter('tf_suffix').get_parameter_value().string_value
         self.robot_name = self._node.get_parameter('robot_name').get_parameter_value().string_value
         self._robot_base_link = self.robot_name + '/base_link'+ tf_suffix
-        self._odom_link = self.robot_name + '/odom' # In the sim, this messes things up because we get the odom message not in the odom frame.
-        #self._odom_link = 'unity_origin'
+
+        use_sim_time = self._node.get_parameter('use_sim_time').get_parameter_value().bool_value
+        if use_sim_time:
+            self._odom_link = 'unity_origin'
+        else:
+            self._odom_link = self.robot_name + '/odom'
+
         self.acados_dir = self._node.get_parameter('acados_dir').get_parameter_value().string_value
         self.world_prefix = self._node.get_parameter('world_prefix').get_parameter_value().string_value
         dr_frame = self._node.get_parameter('dr_frame').get_parameter_value().string_value
@@ -86,9 +91,10 @@ class DiveSub():
         self._pitch = None
 
         # Trajectory tracking variables.
-        self.path = None
+        self.path = None # numpy array for the MPCPathServer
         self.path_len = None
         self.current_idx = 0
+        self.path_msg = None # PathMessage for the PIDPathServer to save
 
         self._mission_state = MissionStates.NONE
 
@@ -114,13 +120,15 @@ class DiveSub():
         self._control_input['stern'] = self.param['tv_u_neutral']
         self._control_input['rudder'] = self.param['tv_u_neutral']
 
-        #self.state_sub = node.create_subscription(msg_type=Odometry, topic='smarc/odom', callback=self._states_cb, qos_profile=10)
         self.state_sub = node.create_subscription(msg_type=Odometry, topic=ControlTopics.STATES, callback=self._states_cb, qos_profile=10)
         self.waypoint_sub = node.create_subscription(msg_type=PoseStamped, topic=ControlTopics.WAYPOINT, callback=self._wp_cb, qos_profile=10)
         self.joy_depth_setpoint_sub = node.create_subscription(msg_type=Float64, topic=ControlTopics.ELEV_SP_TOP, callback=self._joy_depth_setpoint_cb, qos_profile=10)
         self.depth_sub = node.create_subscription(msg_type=PoseWithCovarianceStamped, topic=DRTopics.DR_DEPTH_POSE_TOPIC, callback=self._depth_cb, qos_profile=10)
         self.pitch_sub = node.create_subscription(msg_type=Imu, topic=ControlTopics.PITCH, callback=self._pitch_cb, qos_profile=10)
 
+        # FIXME: This is never used, check if we use self.path anywhere
+        # self.path is used by the MPCPathServer as a numpy array to send to the MPC. 
+        # otherwise it's not used, so we could use it with the PIDPathServer as ros path?
         # Path subscriber - Added for trajectory tracking
         #self.path_sub = node.create_subscription(msg_type=TrajectoryMPC, topic='planned_path', callback=self._path_cb, qos_profile=10)
 
@@ -275,6 +283,7 @@ class DiveSub():
             return
 
         if self._tf_base_link_global is None:
+            self._loginfo("No tf base link global yet")
             return
 
         self._waypoint_in_odom = tf2_geometry_msgs.do_transform_pose(self._waypoint_global.pose, self._tf_odom_global)
@@ -517,6 +526,9 @@ class DiveSub():
         """
         
         self.current_idx = idx
+        
+    def get_current_idx(self):
+        return self.current_idx
 
     def update(self):
         """
