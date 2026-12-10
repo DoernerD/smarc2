@@ -297,7 +297,10 @@ class Runner:
             io.spin_for(1.0)
         finally:
             io.on_odom = None
-            io.stop_props()
+            try:
+                io.stop_props()  # after Ctrl-C rclpy may be shut down; Unity zeroes
+            except Exception:    # the props itself when commands stop (< 2 Hz)
+                pass
             fcsv.close()
             self.stop_bag(bag)
         meta.update(outcome=outcome, segment_times=seg_times, wall_time=time.monotonic() - t_wall0,
@@ -332,6 +335,16 @@ def main():
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "config.yaml"), "w") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
+    from vehicle_io import load_platform, platform_path
+    try:
+        from sam_diving_controller.Platform import unset_signs
+    except ImportError:
+        from vehicle_io import SignMap  # noqa: F401  (vehicle_io set up the path)
+        from sam_diving_controller.Platform import unset_signs
+    missing = unset_signs(load_platform(platform_path(cfg["platform"])))
+    if missing:
+        sys.exit(f"platform {cfg['platform']}: signs unset ({', '.join(missing)}); run the sign checks "
+                 "and fill in the platform file first. Nothing was commanded.")
     rclpy.init()
     io = VehicleIO(cfg["platform"], name="excitation_runner")
     io.wait_ready()
@@ -352,6 +365,10 @@ def main():
             if a.resume and os.path.exists(os.path.join(mdir, "meta.json")):
                 print(f"[{i}/{len(ms)}] {m['name']}: done before, skipped")
                 continue
+            if os.path.isdir(mdir):  # interrupted earlier: keep it aside, record again
+                old = f"{mdir}.interrupted_{datetime.datetime.now():%H%M%S}"
+                os.rename(mdir, old)
+                print(f"[{i}/{len(ms)}] {m['name']}: partial run moved to {os.path.basename(old)}")
             print(f"[{i}/{len(ms)}] {m['name']} ({m['group']}{', validation' if m['validation'] else ''})",
                   flush=True)
             meta = Runner(cfg, out, io).run_one(m)
@@ -366,7 +383,10 @@ def main():
             man.flush()
             print(f"  -> {meta['outcome']} ({meta.get('wall_time', 0):.0f} s)", flush=True)
     finally:
-        io.stop_props()
+        try:
+            io.stop_props()
+        except Exception:
+            pass
         man.close()
         total = time.monotonic() - t_all
         with open(os.path.join(out, "run.txt"), "a") as f:
