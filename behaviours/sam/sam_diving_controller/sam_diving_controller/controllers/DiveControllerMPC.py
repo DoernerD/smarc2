@@ -56,7 +56,12 @@ class DiveControllerMPC(DiveControllerInterface):
         self._node.declare_parameter("mpcc_overrides", "")
         cfg_path = self._node.get_parameter("mpcc_config").get_parameter_value().string_value
         cfg_over = self._node.get_parameter("mpcc_overrides").get_parameter_value().string_value
-        self.cfg = load_config(cfg_path or None, [o for o in cfg_over.split(";") if o.strip()])
+        # mpcc_mode: "path" (default) or "area_turn"; a config file's `mode:` key also selects it.
+        self._node.declare_parameter("mpcc_mode", "")
+        mode = self._node.get_parameter("mpcc_mode").get_parameter_value().string_value or None
+        self.cfg = load_config(cfg_path or None, [o for o in cfg_over.split(";") if o.strip()], kind=mode)
+        self.area_mode = self.cfg.get("mode") == "area_turn"
+        self._loginfo(f"MPCC mode: {self.cfg.get('mode')}")
         self._loginfo(f"MPCC config: {cfg_path or 'default'}; overrides: {cfg_over or 'none'}")
 
         # Rebuild the solver even if a build for these settings exists.
@@ -88,10 +93,18 @@ class DiveControllerMPC(DiveControllerInterface):
         self._loginfo(f"Model parameter set: {model_params}")
 
         log_fns = {"info": self._loginfo, "warn": self._logwarn, "info_once": self._loginfo_once}
-        self.ctrl = MPCCController(
-            self.cfg, walls=self.platform.get("walls"), build=build, rate=self._dt,
-            interpolators=interps, ref_is_trajectory=ref_is_trajectory,
-            log=lambda level, msg: log_fns[level](msg), model_params=model_params)
+        if self.area_mode:
+            # The trajectory from the path client only starts the mission; the
+            # task (centre, radius, heading change, depth) comes from the config.
+            from smarc_modelling.control.area_turn_controller import AreaTurnController
+            self.ctrl = AreaTurnController(
+                self.cfg, walls=self.platform.get("walls"), limits=self.platform, build=build, rate=self._dt,
+                log=lambda level, msg: log_fns[level](msg), model_params=model_params)
+        else:
+            self.ctrl = MPCCController(
+                self.cfg, walls=self.platform.get("walls"), limits=self.platform, build=build, rate=self._dt,
+                interpolators=interps, ref_is_trajectory=ref_is_trajectory,
+                log=lambda level, msg: log_fns[level](msg), model_params=model_params)
         self.ctrl.tv_map = lambda stern, rudder: (self._signs.stern(stern), self._signs.rudder(rudder))
         self.N_horizon = self.ctrl.N_horizon
         self.nmpc = self.ctrl.nmpc
@@ -185,12 +198,11 @@ class DiveControllerMPC(DiveControllerInterface):
 
         res = self.ctrl.step(x13, vbs, lcg, trace_time=trace_time, debug=self._print_ref_state_debug)
 
-        if res.command is None:
-            self._set_actuators_neutral()
-            if res.mpc_solution is None:
-                return
-        else:
-            self.set_publishers(res.command)
+        # res.command is what to publish: the solution, clipped to the actuator
+        # limits, or the configured neutral on a failed tick (res.neutral).
+        # Both go through the platform signs.
+        self.set_publishers(res.command)
+        if not res.neutral:
             if res.debug is not None:
                 self._print_ref_state_throttle += 1
                 if self._print_ref_state_throttle >= self._print_ref_state_period:
@@ -205,7 +217,11 @@ class DiveControllerMPC(DiveControllerInterface):
                 self._close_trace_csv()
                 self._trace_writer = None
 
-        self._dive_sub.set_current_idx(res.traj_idx)
+        if self.area_mode:
+            # The action server completes when current_idx reaches the path length.
+            self._dive_sub.set_current_idx(10 ** 9 if res.completed else 0)
+        else:
+            self._dive_sub.set_current_idx(res.traj_idx)
         self._loginfo(res.info)
 
     # ---- references ------------------------------------------------------------
@@ -305,6 +321,17 @@ class DiveControllerMPC(DiveControllerInterface):
         return odom_wp
 
     # ---- output ------------------------------------------------------------------
+
+    def _set_actuators_neutral(self):
+        """Mission-state neutral. With all platform signs set, publish the
+        controller's neutral (model convention, failure.neutral) through the
+        signs, so VBS 0 means "float up" on every platform; with signs unset,
+        the parameter values as before (the controller does not engage then)."""
+        if self._unset_signs or not hasattr(self, "ctrl"):
+            return super()._set_actuators_neutral()
+        from sam_diving_controller.IDivePub import ActuatorStates
+        if self._dive_pub.get_actuator_states() == ActuatorStates.ENGAGED:
+            self.set_publishers(self.ctrl.neutral)
 
     def set_publishers(self, command):
         """Publish a command (model convention) with the platform signs.

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Protocol
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
 
@@ -75,10 +76,13 @@ def run_mode( *, node_name: str, build: Callable[[Node, Rates], Components],
 
     try:
         rclpy.spin(node, executor=executor)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        node.get_logger().info("Shutting down")
+        # On SIGINT rclpy's own signal handler has already shut the context
+        # down; a second rclpy.shutdown() raised "rcl_shutdown already called".
+        print("dive_runner: shutting down", flush=True)
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 

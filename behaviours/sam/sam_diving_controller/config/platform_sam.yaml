@@ -29,6 +29,16 @@ walls:
   y: [-2.5, 2.5]
   z: [0.0, 3.0]
 
+# Platform limits (not controller tuning).
+limits:
+  # Pitch limit: keeps the DVL's bottom lock (dead reckoning). History in git:
+  # 15 -> 20 -> 30 -> 45 -> 30 -> 45 deg, comment "protects DR". The next hardware
+  # iteration is meant to pitch to 90 deg; the controller's angle errors are
+  # valid only below 90 (see smarc_modelling control/control.py).
+  pitch_max_deg: 30.0                 # last value used on the vehicle line (02644ec "DIVER TESTS!", 2026-04-13);
+                                      # CONFIRM against the DVL's bottom-lock spec before running
+  hull_half_length: 0.75              # m, CO to nose / tail along the hull axis (1.5 m hull); not measured
+
 thruster_deadzone_rpm: -1.0           # about 200 rpm per old notes; -1 = not measured
 
 # Controller model parameter set (smarc_modelling vehicles/params/sam_<set>.yaml,

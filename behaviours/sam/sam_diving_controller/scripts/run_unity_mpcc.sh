@@ -2,7 +2,7 @@
 # One MPCC run in the Unity sim: start the controller and the path client,
 # send the start trigger, wait for completion or timeout, shut down.
 #
-#   run_unity_mpcc.sh [--config FILE] [--override 'a.b=1;c.d=false'] [--name NAME]
+#   run_unity_mpcc.sh [--config FILE] [--override 'a.b=1;c.d=false'] [--name NAME] [--mode path|area_turn]
 #                     [--trajectory CSV] [--interp X Y Z] [--timeout SEC] [--platform sim]
 #                     [--reset [X Y Z YAW_DEG]] [--model-params default|sim|FILE]
 #
@@ -27,6 +27,7 @@ TIMEOUT=400
 PLATFORM=sim
 RESET=""
 MODEL_PARAMS=""
+MODE=""
 RESET_POSE=()
 DOMAIN=${ROS_DOMAIN_ID:-42}
 
@@ -34,6 +35,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --config) CONFIG=$(readlink -f "$2"); shift 2 ;;
     --override) OVERRIDES="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
     --name) NAME="$2"; shift 2 ;;
     --trajectory) TRAJ=$(readlink -f "$2"); shift 2 ;;
     --interp) INTERP=("$2" "$3" "$4"); shift 4 ;;
@@ -114,6 +116,7 @@ trap cleanup EXIT INT TERM
 cd "$OUT"   # the acados sim integrator writes c_generated_code to the working directory
 setsid ros2 launch sam_diving_controller mpc_trajectory_tracking.launch.py \
   platform:="$PLATFORM" ${CONFIG:+mpcc_config:="$CONFIG"} ${OVERRIDES:+mpcc_overrides:="$OVERRIDES"} \
+  ${MODE:+mpcc_mode:="$MODE"} \
   mpcc_x_interpolator:="${INTERP[0]}" mpcc_y_interpolator:="${INTERP[1]}" mpcc_z_interpolator:="${INTERP[2]}" \
   debug_trace_csv_path:="$OUT/trace.csv" mission_timeout_sec:="$TIMEOUT" \
   ${MODEL_PARAMS:+model_params:="$MODEL_PARAMS"} \
@@ -138,7 +141,7 @@ echo "trigger: $(date -Is)" >> "$OUT/run.txt"
 
 OUTCOME=timeout
 while :; do
-  if grep -q "Trajectory complete\|--> COMPLETED" "$OUT/controller.log"; then OUTCOME=completed; break; fi
+  if grep -q "Trajectory complete\|--> COMPLETED\|Area turn complete" "$OUT/controller.log"; then OUTCOME=completed; break; fi
   if grep -q "Mission Cancelled\|cancelled by timeout" "$OUT/controller.log" "$OUT/path_client.log"; then
     OUTCOME=aborted; break
   fi
