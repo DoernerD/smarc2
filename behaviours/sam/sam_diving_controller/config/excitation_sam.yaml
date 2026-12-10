@@ -1,0 +1,115 @@
+# Excitation runs for the REAL vehicle in the KTH tank. Same runner as the sim:
+#   python3 scripts/excitation_runner.py config/excitation_sam.yaml --dry-run
+# NOT RUN YET. Before use (see doc/tank_excitation_notes.md):
+# - platform_sam.yaml: signs set (the runner refuses unset signs), frames,
+#   walls and neutral_actuators measured in the tank;
+# - check the topic names below and that smarc/odom + the odom->mocap TF exist;
+# - reset is manual: the runner prints the start pose and waits for Enter.
+# Thrust-vector and RPM feedback do not exist on the vehicle: the fits use the
+# commanded values.
+
+platform: sam
+reset: manual                # teleport | manual
+record_bag: true
+bag_topics:                  # relative to /<robot>/ unless they start with /
+  - /clock
+  - /tf
+  - /tf_static
+  - smarc/odom
+  - smarc/depth
+  - core/imu
+  - core/vbs_cmd
+  - core/lcg_cmd
+  - core/thrust_vector_cmd
+  - core/thruster1_cmd
+  - core/thruster2_cmd
+  - core/vbs_fb
+  - core/lcg_fb
+  # mocap pose topic of the tank system: add it here
+
+guard:
+  margin: 0.5                # m from any x/y wall, checked at bow and stern
+  z_max: 2.3                 # m, mocap; deepest allowed hull point (gravel below)
+  z_min: -0.1                # m, mocap; shallowest hull point (surface is about -0.3)
+
+reset_settings:
+  timeout: 60                # s per teleport
+  pos_tol: 0.15              # m
+  iterations: 3
+
+neutral: {vbs: 50, lcg: 50}  # REPLACE with the trimmed values found in the tank
+
+# Start poses (mocap). Vehicle centre; the hull reaches 0.75 m fore and aft.
+poses:
+  west:      {x: 1.3, y: 0.0, z: 1.2, yaw_deg: 0}
+  east_rev:  {x: 7.6, y: 0.0, z: 1.2, yaw_deg: 0}     # facing +x, for reverse runs
+  centre:    {x: 4.5, y: 0.0, z: 1.2, yaw_deg: 0}
+  shallow:   {x: 4.5, y: 0.0, z: 0.4, yaw_deg: 0}     # for sinking VBS runs
+  deep:      {x: 4.5, y: 0.0, z: 2.0, yaw_deg: 0}     # for rising VBS runs
+
+groups:
+  # Static trim 1 + 3: VBS held, at LCG = neutral (trim). Vertical speed and pitch.
+  vbs_hold:
+    levels: [30, 40, 60, 70, 85, 100, 0]
+    repeat_levels: [70]
+    validation_levels: [55, 20]
+    lcg: 50
+    baseline: 3              # s at neutral before the step
+    hold: 90                 # s, or until the depth guard
+  # Static trim 2: LCG held at neutral VBS until pitch settles.
+  lcg_hold:
+    levels: [0, 25, 50, 75, 100]
+    repeat_levels: [0, 100]
+    validation_levels: [60]
+    baseline: 3
+    hold: 45
+  # Surge: from rest, rpm step to steady speed, then coast.
+  surge:
+    forward: [250, 450, 700]
+    reverse: [-250, -500]
+    repeat_levels: [450]
+    validation_levels: [350, -375]
+    rest: 2
+    max_thrust: 30           # s
+    stop_thrust_bow_x: 7.2   # forward runs: thrust off when the bow passes this x
+    stop_thrust_stern_x: 1.8 # reverse runs: thrust off when the stern passes this x
+    coast: 15
+  # Yaw at speed: accelerate straight, then rudder step.
+  yaw_step:
+    rpm: 450
+    amplitudes_deg: [2, 4, 7]
+    repeat_amplitudes: [7]
+    validation_amplitudes: [5.5]
+    run_up_bow_x: 4.0        # rudder step when the bow passes this x
+    run_up_max: 20
+    hold: 30
+    start_y: 1.6             # start at y = -1.6 for a starboard turn, +1.6 for port
+    coast: 5
+  # Yaw from rest: full rudder with thrust, and the controller's pivot pattern.
+  pivot:
+    rpm: 450
+    rudder_deg: 7
+    full_rudder_hold: 40
+    alternate_half_period: 4     # s forward, then s reverse with the rudder flipped
+    alternate_cycles: 6
+    reverse_rpm: -500
+    validation: [alternate_port]
+  # Pitch at speed: stern-plane step.
+  pitch_step:
+    rpm: 450
+    amplitudes_deg: [3, 7]
+    validation_amplitudes: [5]
+    run_up_bow_x: 4.0
+    run_up_max: 20
+    hold: 15
+    coast: 5
+  # Actuator steps, feedback recorded.
+  actuators:
+    vbs_steps: [80, 20, 50]      # % ; each held vbs_hold s
+    vbs_hold: 15
+    lcg_steps: [100, 0, 50]
+    lcg_hold: 8
+    tv_steps_deg: [7, -7, 0]     # stern then rudder, no rpm; no feedback on the sim
+    tv_hold: 2
+    rpm_steps: [450, 0, -500, 0]
+    rpm_hold: 3
