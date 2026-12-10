@@ -138,7 +138,7 @@ echo "trigger: $(date -Is)" >> "$OUT/run.txt"
 
 OUTCOME=timeout
 while :; do
-  if grep -q "Trajectory complete" "$OUT/controller.log"; then OUTCOME=completed; break; fi
+  if grep -q "Trajectory complete\|--> COMPLETED" "$OUT/controller.log"; then OUTCOME=completed; break; fi
   if grep -q "Mission Cancelled\|cancelled by timeout" "$OUT/controller.log" "$OUT/path_client.log"; then
     OUTCOME=aborted; break
   fi
