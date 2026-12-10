@@ -52,6 +52,7 @@ def _setup(context):
             "mpcc_y_interpolator": lc("mpcc_y_interpolator"),
             "mpcc_z_interpolator": lc("mpcc_z_interpolator"),
             "mission_timeout_sec": float(lc("mission_timeout_sec")),
+            "model_params": lc("model_params"),
         },
     ]
     return [GroupAction([
@@ -78,6 +79,7 @@ def generate_launch_description():
         ("mpcc_y_interpolator", "cubic", "cubic | pchip (use pchip for the gentle_dive trajectories)"),
         ("mpcc_z_interpolator", "cubic", "cubic | pchip"),
         ("mission_timeout_sec", "370.0", "abort the mission after this many seconds"),
+        ("model_params", "", "controller model parameter set: default | sim | FILE; empty = the platform's"),
     ]
     return LaunchDescription(
         [DeclareLaunchArgument(n, default_value=d, description=h) for n, d, h in args]

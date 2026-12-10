@@ -4,7 +4,7 @@
 #
 #   run_unity_mpcc.sh [--config FILE] [--override 'a.b=1;c.d=false'] [--name NAME]
 #                     [--trajectory CSV] [--interp X Y Z] [--timeout SEC] [--platform sim]
-#                     [--reset [X Y Z YAW_DEG]]
+#                     [--reset [X Y Z YAW_DEG]] [--model-params default|sim|FILE]
 #
 # --reset: before the run, teleport the vehicle (sim_reset.py) to the platform's
 # spawn pose, or to the given mocap pose, with neutral actuators, and wait until
@@ -26,6 +26,7 @@ INTERP=(cubic pchip cubic)   # the 360 path needs pchip on y
 TIMEOUT=400
 PLATFORM=sim
 RESET=""
+MODEL_PARAMS=""
 RESET_POSE=()
 DOMAIN=${ROS_DOMAIN_ID:-42}
 
@@ -38,10 +39,11 @@ while [ $# -gt 0 ]; do
     --interp) INTERP=("$2" "$3" "$4"); shift 4 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --platform) PLATFORM="$2"; shift 2 ;;
+    --model-params) MODEL_PARAMS="$2"; shift 2 ;;
     --reset)
       RESET=1; shift
       if [ $# -ge 4 ] && [[ "$1" =~ ^-?[0-9.]+$ ]]; then RESET_POSE=("$1" "$2" "$3" "$4"); shift 4; fi ;;
-    -h|--help) sed -n 2,19p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,20p "$0"; exit 0 ;;
     *) echo "unknown argument $1"; exit 2 ;;
   esac
 done
@@ -74,6 +76,7 @@ ROBOT=$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['ro
   echo "overrides: ${OVERRIDES:-none}"
   echo "trajectory: ${TRAJ:-path_client default}"
   echo "interpolators: ${INTERP[*]}"
+  echo "model params: ${MODEL_PARAMS:-from platform file}"
   echo "timeout: $TIMEOUT s"
   echo "git smarc2: $(git -C "$HOME/dev/ros2_ws/src/smarc2" rev-parse --short HEAD)$(git -C "$HOME/dev/ros2_ws/src/smarc2" diff --quiet HEAD -- behaviours || echo '+dirty')"
   echo "git smarc_modelling: $(git -C "$HOME/dev/smarc_modelling" rev-parse --short HEAD)$(git -C "$HOME/dev/smarc_modelling" diff --quiet HEAD || echo '+dirty')"
@@ -113,6 +116,7 @@ setsid ros2 launch sam_diving_controller mpc_trajectory_tracking.launch.py \
   platform:="$PLATFORM" ${CONFIG:+mpcc_config:="$CONFIG"} ${OVERRIDES:+mpcc_overrides:="$OVERRIDES"} \
   mpcc_x_interpolator:="${INTERP[0]}" mpcc_y_interpolator:="${INTERP[1]}" mpcc_z_interpolator:="${INTERP[2]}" \
   debug_trace_csv_path:="$OUT/trace.csv" mission_timeout_sec:="$TIMEOUT" \
+  ${MODEL_PARAMS:+model_params:="$MODEL_PARAMS"} \
   > "$OUT/controller.log" 2>&1 &
 CTRL_PID=$!
 

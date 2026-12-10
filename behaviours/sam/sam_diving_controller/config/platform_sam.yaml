@@ -30,3 +30,7 @@ walls:
   z: [0.0, 3.0]
 
 thruster_deadzone_rpm: -1.0           # about 200 rpm per old notes; -1 = not measured
+
+# Controller model parameter set (smarc_modelling vehicles/params/sam_<set>.yaml,
+# or a file); launch argument model_params overrides it.
+model_params: default

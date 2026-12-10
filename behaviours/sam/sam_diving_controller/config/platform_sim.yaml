@@ -45,3 +45,8 @@ teleport_rise: 0.30                   # m the vehicle rises after a teleport at 
 spawn:
   odom_enu: {x: 3.501, y: 0.0, z: -0.679, yaw_deg: 180.0}   # pitch 1.6 deg nose up
   mocap: {x: 1.24, y: 0.0, z: 0.37, yaw_deg: 0.0}           # same pose, controller frame
+
+# Controller model parameter set (smarc_modelling vehicles/params/sam_<set>.yaml,
+# or a file); launch argument model_params overrides it. "sim" = identified on
+# this simulator (handoff 04); "default" = sam_params.py.
+model_params: sim

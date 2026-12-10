@@ -80,11 +80,18 @@ class DiveControllerMPC(DiveControllerInterface):
             interps.append(self._node.get_parameter(
                 f"mpcc_{ax}_interpolator").get_parameter_value().string_value)
 
+        # Model parameter set: the launch's model_params, else the platform's
+        # (default | sim | file; smarc_modelling vehicles/params/sam_<set>.yaml).
+        self._node.declare_parameter("model_params", "")
+        model_params = (self._node.get_parameter("model_params").get_parameter_value().string_value
+                        or self.platform.get("model_params", "default"))
+        self._loginfo(f"Model parameter set: {model_params}")
+
         log_fns = {"info": self._loginfo, "warn": self._logwarn, "info_once": self._loginfo_once}
         self.ctrl = MPCCController(
             self.cfg, walls=self.platform.get("walls"), build=build, rate=self._dt,
             interpolators=interps, ref_is_trajectory=ref_is_trajectory,
-            log=lambda level, msg: log_fns[level](msg))
+            log=lambda level, msg: log_fns[level](msg), model_params=model_params)
         self.ctrl.tv_map = lambda stern, rudder: (self._signs.stern(stern), self._signs.rudder(rudder))
         self.N_horizon = self.ctrl.N_horizon
         self.nmpc = self.ctrl.nmpc
