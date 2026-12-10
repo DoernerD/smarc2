@@ -13,6 +13,7 @@ from scipy.optimize import minimize_scalar
 from scipy.spatial.transform import Rotation as R
 from smarc_control_msgs.msg import ControlInput
 from smarc_modelling.control.control import *
+from smarc_modelling.control.mpcc_config import load_config
 from smarc_modelling.vehicles.SAM_casadi import SAM_casadi
 
 from sam_diving_controller.controllers.DiveControllerInterface import (
@@ -57,35 +58,20 @@ class DiveControllerMPC(DiveControllerInterface):
         self.rpm_hat_1 = 0.0
         self.rpm_hat_2 = 0.0
         
-        # Total speed (norm of u,v,w) below which the last waypoint is
-        # declared reached and the action server is allowed to signal COMPLETED.
-        # SIM: 0.15 -> 0.12 
-        self._vel_stop_threshold = 0.12  # m/s
+        # MPCC configuration (smarc_modelling control/config/mpcc_default.yaml),
+        # optionally merged with a user file and ';'-separated dotted overrides.
+        self._node.declare_parameter("mpcc_config", "")
+        self._node.declare_parameter("mpcc_overrides", "")
+        cfg_path = self._node.get_parameter("mpcc_config").get_parameter_value().string_value
+        cfg_over = self._node.get_parameter("mpcc_overrides").get_parameter_value().string_value
+        self.cfg = load_config(cfg_path or None, [o for o in cfg_over.split(";") if o.strip()])
+        cfg = self.cfg
+        self._loginfo(f"MPCC config: {cfg_path or 'default'}; overrides: {cfg_over or 'none'}")
 
-        # Position tolerance for completion detection at the final waypoint.
-        # SIM: 1.0 -> 0.5 -> 0.75 -> 1.0.  Widened 0.75 -> 1.0 because the
-        # rudder-and-surge controller is nonholonomic — once the vehicle
-        # has traced the full path and decelerated to a stop, it cannot
-        # translate LATERALLY to close a residual XY offset without
-        # either lateral thrust (which the vehicle doesn't have) or
-        # executing another full pivot-and-approach cycle (which gains
-        # only a few tens of cm and is not the mission's intent).  User
-        # reported the vehicle stopping "a smidge outside the completion
-        # radius" but being structurally unable to close the remaining
-        # gap, causing the mission to time out even though the
-        # trajectory was effectively complete.  1.0 m is loose enough to
-        # absorb this nonholonomic residual while still being tight
-        # enough relative to a ~12 m path (8 % of path length).  The
-        # tighter r_track=0.5 m in control.py takes care of keeping the
-        # vehicle close during the tracking phase, so the wider
-        # completion tolerance only relaxes the FINAL-waypoint check,
-        # not the path-tracking behaviour.
-        self._final_pos_tolerance = 1.0  # m
-
-        # Debounce counter for COMPLETED detection.  All stopping conditions must be
-        # satisfied for this many consecutive control steps before the action is
-        # declared COMPLETED.
-        self._completion_debounce_required = 3   # steps (~0.3 s at 10 Hz)
+        # Completion: all conditions held for `debounce` consecutive ticks.
+        self._vel_stop_threshold = cfg["completion"]["speed"]
+        self._final_pos_tolerance = cfg["completion"]["position"]
+        self._completion_debounce_required = cfg["completion"]["debounce"]
         self._completion_debounce_count = 0
 
         # Extract the CasADi model
@@ -108,28 +94,11 @@ class DiveControllerMPC(DiveControllerInterface):
                 "The controller will not engage the actuators until they are set.")
         self._loginfo(f"Platform signs: {self.platform['signs']}")
 
-        # create nmpc object for the OCP
-        # SIM: N_horizon 30 -> 45 (Tf 3.0 s -> 4.5 s at dt=0.1).  The 30-stage
-        # horizon was too short to see the payoff of a 180° rotation at the
-        # hairpin: rotating from yaw=0° back to yaw=180° takes ~6 s at the
-        # weak rudder authority available during the brake-forward transition
-        # (low |u| → low lift → ~0.5 rad/s max yaw rate), so at Tf=3 s the
-        # solver never saw the "after rotation, forward surge is free" basin
-        # and preferred the locally-stable "stay at yaw≈0°, just reverse
-        # through the hairpin" solution (trace row 547: theta=7.33, u=-0.27,
-        # yaw_err=-178°, RPMs saturated at -500 for 100+ ticks; 36.7 % of
-        # all run ticks in reverse).  At N=45 the solver can see 4.5 s ahead,
-        # enough to cover brake (1 s) + ~60° of rotation — should drag the
-        # optimum toward the forward-rotated plan even if the full 180° payoff
-        # is still outside the window.  Compute cost ~1.5×; update() latency
-        # should still fit the 100 ms control loop budget.  If 45 isn't
-        # enough, the next step is 60 (Tf=6 s), which covers the full
-        # rotation end-to-end.  If compute becomes a bottleneck at 45/60,
-        # consider dropping dt to 0.15 with N=40 (Tf=6 s, same stages as
-        # current N=30×dt=0.2 but better discretization).
-        self.N_horizon = 45
-        self.mpc_rate = 0.1
-        self.nmpc = NMPC(sam, self.mpc_rate, self.N_horizon, update_solver_settings=build)
+        # OCP (built into a directory keyed by the compiled settings; built if missing).
+        self.N_horizon = int(cfg["ocp"]["horizon"])
+        self.mpc_rate = float(cfg["ocp"]["step"])
+        self.nmpc = NMPC(sam, self.mpc_rate, self.N_horizon, update_solver_settings=build,
+                         config=cfg, walls=self.platform.get("walls"))
         self.nx = self.nmpc.nx  # State vector length + control vector
         self.nu = self.nmpc.nu  # Control derivative vector length
         self.simU = np.zeros(self.nu)
@@ -145,8 +114,8 @@ class DiveControllerMPC(DiveControllerInterface):
 
         # ---- MPCC progress state --------------------------------------------------
         self.theta = 0.0             # current arc-length progress along the path
-        self.v_theta = 0.1           # current velocity along the path (seeded > 0 so the
-        self.delta_v_theta = 0.0     #   solver sees theta advancing from the first solve)
+        self.v_theta = cfg["init"]["v_theta"]  # progress speed; seeded > 0 so theta advances from the first solve
+        self.delta_v_theta = 0.0
         self.theta_total = 0.0       # total arc-length of the loaded trajectory
         self.arc_lengths = None      # cumulative arc-length at each waypoint
         self.path_t_hat = np.zeros((self.N_horizon, 3))    # lookahead tangent per stage (used by cost)
@@ -155,10 +124,9 @@ class DiveControllerMPC(DiveControllerInterface):
         # Terminal-stage local tangent (tracked separately so the terminal
         # parameter vector can carry it without indexing past path_t_local).
         self._terminal_t_local = np.zeros(3)
-        self._v_target = 0.3         # SIM: progress speed target for yref (m/s); matches surge_max=0.3 so solver pulls v_theta to the bound without headroom (reduces end-of-trajectory overshoot).  Lowered 0.4 -> 0.3 to tame post-pivot recovery on the 180°-return trajectory: at v=0.4 the vehicle carried enough lateral momentum through the pivot exit that by the time the rudder brought the nose onto the tangent, the body had already overshot, producing the "oversteer, can't rejoin the line" oscillation.  KE scales with v² so the 25% drop in v is ~44% less ballistic energy into the recovery phase.  The pivot itself is surge-near-zero so it is unaffected by this change.  surge_max in control.py was lowered in lockstep to preserve the "no headroom above cruise target" property that keeps end-of-trajectory braking clean.  NOTE: tried 0.3 -> 0.2 to attack post-pivot sway momentum, but the AUV could not complete the U-turn at v=0.2 — rudder force scales with v² so dropping 0.3 -> 0.2 cuts yaw moment to ~(0.2/0.3)² = 44% of the v=0.3 case, which is below the threshold needed to drive the 180° pivot to completion.  Reverted.  Post-pivot sway addressed instead by truncating the post-pivot straight section in the trajectory (gentle_dive_test_wide_2_pchip_y_short_tail) so the trajectory completes while the vehicle is still in the recovery transient, before the perpendicular-drift attractor establishes.
-        self._v_theta_prev = 0.0     # v_theta from previous solve (for manual propagation)
-        self._depth_locked = False   # armed once z crosses depth_lock_threshold
-        self._wall_locked = False    # armed once x crosses wall_lock_threshold
+        self._v_target = cfg["progress"]["v_target"]  # progress-speed target (m/s)
+        self._depth_locked = False   # armed once z crosses addons.depth_lock.threshold
+        self._wall_locked = False    # armed once x crosses addons.wall_lock.threshold
 
         # Per-axis path interpolators (built in _compute_arc_lengths).  Each
         # is CubicSpline or PchipInterpolator per the mpcc_*_interpolator ROS
@@ -263,6 +231,7 @@ class DiveControllerMPC(DiveControllerInterface):
         This is where all the magic happens.
         """
         t_loop_start = time.time()
+        cfg = self.cfg
         mission_state = self._dive_sub.get_mission_state()
 
         has_ref = self.get_reference()
@@ -334,108 +303,40 @@ class DiveControllerMPC(DiveControllerInterface):
             self._set_actuators_neutral()
             return
 
-        # ---- Depth lock: prevent resurfacing once submerged ----
+        # ---- Depth lock: once deep enough, raise the box z_min (no resurfacing) ----
+        dl = cfg["addons"]["depth_lock"]
         z_now = x_current[2]
-        if not self._depth_locked and z_now >= self.nmpc.depth_lock_threshold:
+        if dl["enabled"] and not self._depth_locked and z_now >= dl["threshold"]:
             self._depth_locked = True
-            self._loginfo(
-                f"Depth lock armed at z={z_now:.2f} m "
-                f"(threshold={self.nmpc.depth_lock_threshold}, "
-                f"min={self.nmpc.depth_lock_min})"
-            )
+            self._loginfo(f"Depth lock armed at z={z_now:.2f} m (threshold={dl['threshold']}, min={dl['min']})")
         if self._depth_locked:
             idx = self.nmpc.IDX_Z_BOX
             for k in range(1, self.N_horizon + 1):
                 lbx = self.ocp_solver.constraints_get(k, "lbx")
-                if lbx[idx] < self.nmpc.depth_lock_min:
-                    lbx[idx] = self.nmpc.depth_lock_min
+                if lbx[idx] < dl["min"]:
+                    lbx[idx] = dl["min"]
                     self.ocp_solver.constraints_set(k, "lbx", lbx)
 
-        # ---- Wall lock: prevent drifting back into the wall ----
+        # ---- Wall lock: once clear of the start wall, raise the box x_min ----
+        wl = cfg["addons"]["wall_lock"]
         x_now = x_current[0]
-        if not self._wall_locked and x_now >= self.nmpc.wall_lock_threshold:
+        if wl["enabled"] and not self._wall_locked and x_now >= wl["threshold"]:
             self._wall_locked = True
-            self._loginfo(
-                f"Wall lock armed at x={x_now:.2f} m "
-                f"(threshold={self.nmpc.wall_lock_threshold}, "
-                f"min={self.nmpc.wall_lock_min})"
-            )
+            self._loginfo(f"Wall lock armed at x={x_now:.2f} m (threshold={wl['threshold']}, min={wl['min']})")
         if self._wall_locked:
             idx = self.nmpc.IDX_X_BOX
             for k in range(1, self.N_horizon + 1):
                 lbx = self.ocp_solver.constraints_get(k, "lbx")
-                if lbx[idx] < self.nmpc.wall_lock_min:
-                    lbx[idx] = self.nmpc.wall_lock_min
+                if lbx[idx] < wl["min"]:
+                    lbx[idx] = wl["min"]
                     self.ocp_solver.constraints_set(k, "lbx", lbx)
 
-        # ---- Build MPCC parameter vector and yref per stage ----
-        # v_theta target ramps from _v_target down to v_floor over the last
-        # decel_dist metres of arc length so the solver plans a smooth
-        # deceleration over many stages instead of seeing "go fast"
-        # everywhere and "stop" only at the terminal.
-        # SIM: 2.5 -> 1.0 -> 0.3 -> 0.8 -> 1.5.  Earlier values of a_brake
-        # (0.007) made the brake funnel the dominant decelerator over the
-        # last ~2 m, so a short decel_dist=0.3 was the right call to avoid
-        # double-deceleration.  With a_brake=0.1 the funnel now only
-        # engages in the last ~0.3 m, so decel_dist IS the main soft
-        # decelerator for v_theta.  0.8 m was enough time to wind v_theta
-        # down smoothly, but the vehicle still carried enough kinetic
-        # energy into the last 0.3 m to overshoot the goal; 1.5 m gives
-        # the stage cost ~3.8 s to pull surge down from 0.4 to 0.1 m/s
-        # (decel ~0.08 m/s²), which is below a_brake=0.1, so the funnel
-        # stays quiet and just acts as a safety net.
-        # SIM: v_floor added so the stage target doesn't ramp to 0 while
-        # the terminal cost pulls to 0.1 — that disagreement was producing
-        # a small equilibrium around ~0.05 m/s at the goal, effectively
-        # cancelling the "small forward push" that yref_e[4]=0.1 was
-        # providing.  With v_floor matching yref_e[4], stage and terminal
-        # targets agree and the vehicle coasts in at 0.1 m/s consistently.
-        decel_dist = 1.5  # [m] arc-length before end to start ramping v_theta down
-        v_floor    = 0.1  # [m/s] minimum v_theta target — matches yref_e[4]
-        for stage in range(self.N_horizon):
-            ref_row = self.ref[stage, :] if stage < self.ref.shape[0] else self.ref[-1, :]
-            p = np.r_[ref_row, self._goal_pos,
-                       self.path_t_hat[stage], self.path_theta_hat[stage],
-                       self.path_t_local[stage]]
-            self.ocp_solver.set(stage, "p", p)
-
-            yref_k = np.zeros(self.nmpc.n_stage_cost)
-            if self.ref_is_traj and self.theta_total > 0:
-                remaining_k = max(self.theta_total - self.path_theta_hat[stage], 0.0)
-                # SIM: re-enabled (was previously `yref_k[4] = self._v_target`
-                # with the ramp commented out).  Disabling the ramp meant
-                # there was ZERO stage-cost deceleration across the
-                # horizon — the solver saw "target = 0.4" at every stage and
-                # only "target = 0.1" at the single terminal stage.  That
-                # single-stage pull cannot dominate a full horizon of
-                # stage-cost "go fast", which is the direct cause of the
-                # late/weak braking and end-of-trajectory overshoot.
-                yref_k[4] = max(
-                    v_floor,
-                    self._v_target * (remaining_k / decel_dist),
-                )
-            else:
-                yref_k[4] = self._v_target
-            self.ocp_solver.cost_set(stage, "yref", yref_k)
-
-        terminal_ref = getattr(self, '_terminal_ref', self.ref[-1, :])
-        p_terminal = np.r_[terminal_ref, self._goal_pos,
-                           self.path_t_hat[-1], self.path_theta_hat[-1],
-                           self._terminal_t_local]
+        # ---- Parameters and progress-speed targets per stage ----
+        self._set_stage_params_and_yref()
+        p_terminal = self._terminal_params()
         self.ocp_solver.set(self.N_horizon, "p", p_terminal)
-        # SIM: yref_e[4] = v_theta target at terminal.  Zero was the original
-        # "stop exactly at terminal" target, but combined with Q_sync=120 it
-        # made the solver plan to reach x[7]=0 at horizon end, and in MPC
-        # that back-propagates to "command RPM≈0 now" when within ~3 s of
-        # the goal.  The vehicle then drifts slowly on drag alone and
-        # sometimes stalls before the completion-tolerance debounce
-        # triggers.  Setting the terminal target to 0.1 m/s (below the
-        # _vel_stop_threshold of 0.15) means the solver plans a gentle
-        # coast-in instead of a hard brake — the small forward bias the
-        # vehicle needs — while still being counted as "stopped" by the
-        # completion logic.
         yref_e = np.zeros(self.nmpc.n_terminal_cost)
-        yref_e[4] = 0.1  # v_theta target
+        yref_e[4] = cfg["progress"]["terminal_v_theta"]
         self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
 
         # Set current state
@@ -461,11 +362,8 @@ class DiveControllerMPC(DiveControllerInterface):
                 f"theta={self.theta:.2f}/{self.theta_total:.2f} "
                 f"v_theta={self.v_theta:.3f}"
             )
-            # Tier 1 — light recovery: just run more SQP iterations on the
-            # existing iterate.  The previous solution is usually close; it
-            # just needs 1-2 more iterations to converge.  This preserves
-            # warm-start quality → much better control than a full reset.
-            for attempt in range(3):
+            # Light recovery: more SQP iterations on the current iterate.
+            for attempt in range(cfg["recovery"]["light_solves"]):
                 status = self.ocp_solver.solve()
                 if status == 0:
                     self._loginfo(f"Light recovery after {attempt+1} extra iterations")
@@ -485,13 +383,9 @@ class DiveControllerMPC(DiveControllerInterface):
                 self.ocp_solver.set(0, "lbx", x_current)
                 self.ocp_solver.set(0, "ubx", x_current)
                 for stg in range(self.N_horizon):
-                    ref_row = self.ref[stg, :] if stg < self.ref.shape[0] else self.ref[-1, :]
-                    p = np.r_[ref_row, self._goal_pos,
-                               self.path_t_hat[stg], self.path_theta_hat[stg],
-                               self.path_t_local[stg]]
-                    self.ocp_solver.set(stg, "p", p)
+                    self.ocp_solver.set(stg, "p", self._stage_params(stg))
                 self.ocp_solver.set(self.N_horizon, "p", p_terminal)
-                for attempt in range(5):
+                for attempt in range(cfg["recovery"]["heavy_solves"]):
                     status = self.ocp_solver.solve()
                     if status == 0:
                         self._loginfo(f"Heavy recovery after {attempt+1} re-solves")
@@ -540,53 +434,43 @@ class DiveControllerMPC(DiveControllerInterface):
         # states. All rates are in model convention; sign is applied in
         # _map_actuator_commands / _rpm1_sign() at publishing time.
         u_k = self.ocp_solver.get(0, "u")
-        self.a_hat_stern = np.clip(self.a_hat_stern + self._dt * u_k[2], -0.122173, 0.122173)
-        self.a_hat_rudder = np.clip(self.a_hat_rudder + self._dt * u_k[3], -0.122173, 0.122173)
-        self.rpm_hat_1 = np.clip(self.rpm_hat_1 + self._dt * u_k[4], -500.0, 450.0)
-        self.rpm_hat_2 = np.clip(self.rpm_hat_2 + self._dt * u_k[5], -500.0, 450.0)
+        tv_clip = cfg["estimator"]["thrust_vector_clip"]
+        rpm_lo, rpm_hi = cfg["bounds"]["rpm"]
+        self.a_hat_stern = np.clip(self.a_hat_stern + self._dt * u_k[2], -tv_clip, tv_clip)
+        self.a_hat_rudder = np.clip(self.a_hat_rudder + self._dt * u_k[3], -tv_clip, tv_clip)
+        self.rpm_hat_1 = np.clip(self.rpm_hat_1 + self._dt * u_k[4], rpm_lo, rpm_hi)
+        self.rpm_hat_2 = np.clip(self.rpm_hat_2 + self._dt * u_k[5], rpm_lo, rpm_hi)
         
         self.delta_v_theta = u_k[6]
 
-        # Update MPCC progress variable.
-        # Theta is set by projecting the vehicle position onto the cubic
-        # spline path.  The solver's v_theta >= 0 hard bound and e_sync
-        # coupling already prevent theta from racing ahead of the vehicle,
-        # so no forward-only ratchet is needed here.
+        # Progress update: theta from projecting the position onto the path
+        # (bounded search around the last theta), v_theta from the solver.
         start_theta_time = time.time()
         if mpc_solution is not None and status == 0 and self.ref_is_traj and self.theta_total > 0:
             p_now = x_current[:3]
-            # Window is now symmetric around theta_hint in _project_onto_path,
-            # so the effective per-tick bound is +/- search_window/2.  Max
-            # vehicle motion per tick is v_max * dt ~= 0.04 m; a +/- 0.15 m
-            # floor gives ~3x slack for catch-up while preventing the
-            # branch-crossing that produced phantom 1 m jumps on tight
-            # pivots.  The v_theta-dependent term still lets the window grow
-            # naturally on long dt or high-speed motion.
-            search_window = max(0.3, self.v_theta * self._dt * 10)
+            pj = cfg["progress"]["projection"]
+            search_window = max(pj["window_min"], self.v_theta * self._dt * pj["window_ticks"])
             theta_proj = self._project_onto_path(
                 p_now, theta_hint=self.theta, window=search_window
             )
-            # SIM: forward-only ratchet restored.  Without it, projection noise
-            # can briefly pull self.theta backward, which then feeds into the
-            # path lookahead and corrupts the reference linearization point.
             theta_old = self.theta
-            self.theta = np.clip(max(theta_proj, theta_old), 0.0, self.theta_total)
+            if cfg["addons"]["progress_ratchet"]["enabled"]:
+                self.theta = np.clip(max(theta_proj, theta_old), 0.0, self.theta_total)
+            else:
+                self.theta = np.clip(theta_proj, 0.0, self.theta_total)
 
-            # SIM: minimum v_theta floor restored so the MPCC progress variable
-            # can't collapse to 0 (which makes the reference geometry freeze and
-            # leaves the solver with no gradient toward motion — the exact stall
-            # mode we were seeing).
-            self.v_theta = max(
-                float(mpc_solution[self.nmpc.N_PHYS_STATES + 1]),
-                0.1,
-            )
+            v_theta_solver = float(mpc_solution[self.nmpc.N_PHYS_STATES + 1])
+            if cfg["addons"]["progress_speed_floor"]["enabled"]:
+                self.v_theta = max(v_theta_solver, cfg["addons"]["progress_speed_floor"]["value"])
+            else:
+                self.v_theta = v_theta_solver
 
         end_theta_time = time.time()
         theta_solver = float(self.ocp_solver.get(1, "x")[self.nmpc.N_PHYS_STATES])
 
         # Completion detection: theta-based (MPCC) + position/velocity check.
         theta_near_end = (
-            self.theta_total > 0 and self.theta >= self.theta_total - 0.7   # increased from 0.1 to 0.5 since 0.1 is quite close to the end.
+            self.theta_total > 0 and self.theta >= self.theta_total - cfg["completion"]["near_end"]
         )
         if self.ref_is_traj and theta_near_end:
             p_current_3d = x_current[:3]
@@ -639,6 +523,35 @@ class DiveControllerMPC(DiveControllerInterface):
 
         return
 
+
+    def _stage_params(self, stage):
+        """Parameter vector of one stage (layout in control.NMPC)."""
+        ref_row = self.ref[stage, :] if stage < self.ref.shape[0] else self.ref[-1, :]
+        return np.r_[ref_row, self._goal_pos,
+                     self.path_t_hat[stage], self.path_theta_hat[stage],
+                     self.path_t_local[stage]]
+
+    def _terminal_params(self, terminal_ref=None):
+        if terminal_ref is None:
+            terminal_ref = getattr(self, '_terminal_ref', self.ref[-1, :])
+        return np.r_[terminal_ref, self._goal_pos,
+                     self.path_t_hat[-1], self.path_theta_hat[-1],
+                     self._terminal_t_local]
+
+    def _set_stage_params_and_yref(self):
+        """Stage parameters, and the progress-speed target per stage: v_target,
+        ramped down to the floor over the last `distance` of path when
+        addons.end_speed_ramp is on."""
+        ramp = self.cfg["addons"]["end_speed_ramp"]
+        for stage in range(self.N_horizon):
+            self.ocp_solver.set(stage, "p", self._stage_params(stage))
+            yref_k = np.zeros(self.nmpc.n_stage_cost)
+            if self.ref_is_traj and self.theta_total > 0 and ramp["enabled"]:
+                remaining_k = max(self.theta_total - self.path_theta_hat[stage], 0.0)
+                yref_k[4] = max(ramp["floor"], self._v_target * (remaining_k / ramp["distance"]))
+            else:
+                yref_k[4] = self._v_target
+            self.ocp_solver.cost_set(stage, "yref", yref_k)
 
     def _map_actuator_commands(self, mpc_solution):
         """Map the model's stern and rudder angles to platform commands
@@ -775,7 +688,8 @@ class DiveControllerMPC(DiveControllerInterface):
 
         result = minimize_scalar(
             _dist_sq, bounds=(lo, hi), method="bounded",
-            options={"xatol": 1e-3, "maxiter": 50},
+            options={"xatol": self.cfg["progress"]["projection"]["xatol"],
+                     "maxiter": self.cfg["progress"]["projection"]["maxiter"]},
         )
         return float(result.x)
 
@@ -1452,8 +1366,9 @@ class DiveControllerMPC(DiveControllerInterface):
         elif not self.ref_is_traj and hasattr(self, "wp_array"):
             target_pos = self.wp_array[:3]
 
-        v_init = 0.1
-        rpm_warm = 300.0  # above the 200 RPM deadzone so SQP sees non-zero thrust
+        cfg = self.cfg
+        v_init = cfg["init"]["v_theta"]
+        rpm_warm = cfg["init"]["rpm_warm"]
         self.rpm_hat_1 = rpm_warm
         self.rpm_hat_2 = rpm_warm
 
@@ -1480,11 +1395,9 @@ class DiveControllerMPC(DiveControllerInterface):
             self.ocp_solver.set(stage, "x", x_init)
 
         u_init = np.zeros(self.nu)
-        u_init[6] = 0.1  # positive delta_v_theta so SQP_RTI can see the progress reward
+        u_init[6] = cfg["init"]["delta_v_theta"]  # > 0 so SQP_RTI sees the progress reward
         for stage in range(self.N_horizon):
             self.ocp_solver.set(stage, "u", u_init)
-
-        self._v_theta_prev = v_init
 
         # Run a few warm-up solves so SQP_RTI can converge the internal
         # iterate before the first real control step.  This prevents the
@@ -1492,36 +1405,14 @@ class DiveControllerMPC(DiveControllerInterface):
         self.ocp_solver.set(0, "lbx", x0)
         self.ocp_solver.set(0, "ubx", x0)
         self.get_current_ref_array()
-        decel_dist = 1.5  # SIM: keep in sync with the value in update()
-        v_floor    = 0.1  # SIM: keep in sync with yref_e[4] / v_floor in update()
-        for stage in range(self.N_horizon):
-            ref_row = self.ref[stage, :] if stage < self.ref.shape[0] else self.ref[-1, :]
-            p = np.r_[ref_row, self._goal_pos,
-                       self.path_t_hat[stage], self.path_theta_hat[stage],
-                       self.path_t_local[stage]]
-            self.ocp_solver.set(stage, "p", p)
-            yref_k = np.zeros(self.nmpc.n_stage_cost)
-            if self.ref_is_traj and self.theta_total > 0:
-                remaining_k = max(self.theta_total - self.path_theta_hat[stage], 0.0)
-                # SIM: re-enabled — see rationale in update()
-                yref_k[4] = max(
-                    v_floor,
-                    self._v_target * (remaining_k / decel_dist),
-                )
-            else:
-                yref_k[4] = self._v_target
-            self.ocp_solver.cost_set(stage, "yref", yref_k)
-        terminal_ref = self.ref[-1, :]
-        p_terminal = np.r_[terminal_ref, self._goal_pos,
-                           self.path_t_hat[-1], self.path_theta_hat[-1],
-                           self._terminal_t_local]
-        self.ocp_solver.set(self.N_horizon, "p", p_terminal)
+        self._set_stage_params_and_yref()
+        # The warm-up uses the last stage's reference for the terminal stage.
+        self.ocp_solver.set(self.N_horizon, "p", self._terminal_params(self.ref[-1, :]))
         yref_e = np.zeros(self.nmpc.n_terminal_cost)
-        yref_e[4] = 0.1  # SIM: terminal v_theta target — see comment in update()
+        yref_e[4] = cfg["progress"]["terminal_v_theta"]
         self.ocp_solver.cost_set(self.N_horizon, "yref", yref_e)
 
-        n_warmup = 5
-        for i in range(n_warmup):
+        for i in range(cfg["init"]["warmup_solves"]):
             status = self.ocp_solver.solve()
             if status == 0:
                 break
@@ -1552,134 +1443,48 @@ class DiveControllerMPC(DiveControllerInterface):
             y_pos = self._current_state.pose.pose.position.y
             z_pos = self._current_state.pose.pose.position.z
 
-            # ---- Propagate theta_hat forward through the horizon ----
-            # Constant-speed propagation with a floor so the solver always
-            # sees some path geometry ahead, even when the vehicle is at rest
-            # or when delta_v_theta is negative during early solves.
-            # No delta_v_theta in the propagation — avoids both the runaway
-            # problem (delta_v_theta positive) and the collapse problem
-            # (delta_v_theta negative).  The solver's internal theta is free
-            # to advance at whatever rate the OCP finds optimal.
+            # ---- Linearisation points theta_hat per stage ----
+            # Propagated from the current theta at the progress target (capped
+            # by the surge limit), independent of the solver's v_theta, so the
+            # horizon always covers about v_target * horizon of path, and
+            # clamped at the path end.
+            cfg = self.cfg
             theta_i = self.theta
             N_half = self.N_horizon // 2
-            # SIM: must match surge_max in control.py (currently 0.4).
-            v_theta_max = 0.4
-
-            # SIM: lookahead rate is DECOUPLED from self.v_theta.  The old
-            # `max(self.v_theta, 0.1)` floor was meant to stop runaway
-            # lookahead, but it has a perverse failure mode on tight
-            # maneuvers (tight k-turns, sharp reversals):
-            #
-            #   * On an overshoot the solver wants v_theta = 0 and
-            #     self.v_theta pins at the 0.1 refloor.
-            #   * v_near then drops to 0.1, so the horizon covers only
-            #     0.1 m/s · 30 · 0.1 s = 0.3 m of arc length.
-            #   * The k-turn segment in gentle_dive_test is ~0.5-1.0 m
-            #     of arc length, so *every* stage of the horizon
-            #     anchors path_theta_hat inside the pivot region.
-            #   * Meanwhile yref_k[4] still pulls v_theta toward
-            #     _v_target = 0.4 — a direct contradiction with a
-            #     horizon that has no "exit" geometry to advance into.
-            #   * The SQP resolves this by oscillating u (which is what
-            #     the CSV shows) while theta and v_theta stay pinned.
-            #
-            # Using _v_target as the lookahead rate keeps horizon
-            # coverage at ~1.2 m regardless of transient solver state,
-            # so the OCP always sees past the pivot.  The theta_total
-            # clamp below still prevents overshoot at the path end, so
-            # there's no "unreachable arc length" regression either —
-            # we're only changing where the linearization points go
-            # during transient self.v_theta collapses, not in steady
-            # state (where self.v_theta ≈ _v_target anyway).
+            v_theta_max = cfg["bounds"]["surge"][1]
             v_lookahead = min(self._v_target, v_theta_max)
             v_near = v_lookahead
             v_far  = v_lookahead
-            
-            # Old:
-            #v_theta_max = 0.5
-            #v_near = min(max(self.v_theta, 0.1), v_theta_max)
-            #v_far  = min(max(self.v_theta * 1.2, 0.15), v_theta_max)
-
-            # No lookahead ramp-down: the theta_total clamp below already
-            # prevents theta_hat from overshooting the path end.  Without the
-            # ramp, stages beyond the endpoint cluster at theta_total, and the
-            # per-stage v_theta target (set in update()) drops to 0 for all of
-            # them.  This gives the solver many stages showing "stop here,"
-            # producing a strong deceleration gradient.
             for stage in range(self.N_horizon):
                 v_stage = v_near if stage < N_half else v_far
                 theta_i = min(theta_i + v_stage * self._dt, self.theta_total)
                 self.path_theta_hat[stage] = theta_i
 
-            # ---- Build reference array with path geometry per stage ----
-            # The heading_offset lets the vehicle anticipate pitch changes
-            # (important for sensor trim).  However, at sharp direction
-            # reversals the offset tangent can flip 180°, corrupting the
-            # contour/lag decomposition (the OCP uses one t_hat for both).
-            # Guard: only apply the offset when the ahead-tangent roughly
-            # agrees with the local tangent (cos > 0); fall back to the
-            # local tangent at sharp reversals.
-            # SIM: 2.0 -> 1.0 -> 0.3 m.  At sim cruise speed 0.4 m/s the
-            # original 2.0 m offset was 5 s ahead — BEYOND the 3 s
-            # prediction horizon (N=30 * dt=0.1).  That meant the t_hat
-            # passed into the OCP (which is also used to decompose
-            # pos_diff into contour + lag in control.py:599-602) was
-            # anchored to a path point the solver couldn't reach inside
-            # its planning window.  On turning sections this caused two
-            # problems:
-            #   1. Pitch reference came from 2 m ahead — vehicle
-            #      prematurely committed to dive geometry the local path
-            #      didn't yet require ("decided to sink first").
-            #   2. Contour error decomposed against the lookahead tangent
-            #      had a bias whose perpendicular pointed in a partially
-            #      wrong direction relative to the LOCAL path tangent —
-            #      causing the rudder to deflect against the upcoming
-            #      turn direction at startup ("steers in the other
-            #      direction").
-            # 1.0 m sat at end-of-horizon (0.4 m/s * 3 s = 1.2 m),
-            # keeping anticipation but eliminating the past-horizon
-            # anchoring.
-            # 1.0 -> 0.3 m (further reduction).  On the gentle_dive_test_
-            # wide_2 trajectory at theta ≈ 5.88 (0.4 m before the hairpin
-            # pivot at s=6.28), stage 0's t_hat at offset=1.0 sampled the
-            # y-spline derivative at s=6.88 — inside the +Y pivot leg
-            # where the pchip-y derivative peaks at ~1.36.  That made
-            # t_hat_y ≈ 1.0 on the dive, so yaw_ref swung to +90° while
-            # the vehicle was still on the straight dive, and the solver
-            # started a CW rotation 0.6 m early.  With offset=0.3, stage
-            # 0 at theta=5.88 samples at s=6.18 — still inside the dive
-            # (y=0 exactly under pchip) — and rotation is not asked for
-            # until the vehicle is ~0.3 m from the pivot.  Late horizon
-            # stages still pick up anticipation via path_theta_hat
-            # propagation (stage 29 at v=0.4 m/s, dt=0.1, N=30 sees
-            # theta + 1.2 m + 0.3 m = 1.5 m ahead), so rotation is
-            # distributed across ~1.2 m of arc length — enough to
-            # stay below rudder saturation at v_target=0.3 m/s.
-            # If a future trajectory needs more anticipation for a
-            # well-separated turn, raise back toward 0.6–0.8 m; the
-            # only constraint is that (theta + offset) for stage 0
-            # should NOT sample past the start of the next tight curve
-            # on the final approach to that curve.
-            heading_offset = 0.3  # [m] pitch-trim lookahead
+            # ---- Reference per stage ----
+            # p_ref and the local tangent at theta_hat; the cost tangent t_hat is
+            # taken `lookahead_tangent.distance` further on, unless that tangent
+            # points backwards relative to the local one (sharp reversal) or the
+            # add-on is off. The track constraint always uses the local tangent.
+            la = cfg["addons"]["lookahead_tangent"]
+            heading_offset = la["distance"]
             self.ref = np.zeros((self.N_horizon, self.nx + self.nu))
             for stage in range(self.N_horizon):
                 p_ref, t_local, _ = self._get_path_geometry(self.path_theta_hat[stage])
-                theta_ahead = min(self.path_theta_hat[stage] + heading_offset, self.theta_total)
-                _, t_ahead, _ = self._get_path_geometry(theta_ahead)
-                if np.dot(t_local, t_ahead) > 0.0:
-                    t_hat = t_ahead
+                if la["enabled"]:
+                    theta_ahead = min(self.path_theta_hat[stage] + heading_offset, self.theta_total)
+                    _, t_ahead, _ = self._get_path_geometry(theta_ahead)
+                    t_hat = t_ahead if np.dot(t_local, t_ahead) > 0.0 else t_local
                 else:
                     t_hat = t_local
 
                 self.ref[stage, :3] = p_ref
                 self.path_t_hat[stage] = t_hat
                 self.path_t_local[stage] = t_local
-                
 
-                # This is never used. The actual computational cost is based on t_hat and p_ref alone
+                # Reference quaternion from t_hat: published for display only,
+                # the cost uses p_ref and t_hat.
                 yaw = np.arctan2(t_hat[1], t_hat[0])
                 pitch = -np.arcsin(np.clip(t_hat[2], -1.0, 1.0))
-                
                 cy, sy = np.cos(yaw / 2), np.sin(yaw / 2)
                 cp, sp = np.cos(pitch / 2), np.sin(pitch / 2)
                 self.ref[stage, 3] = cy * cp       # qw
@@ -1687,22 +1492,19 @@ class DiveControllerMPC(DiveControllerInterface):
                 self.ref[stage, 5] = cy * sp       # qy
                 self.ref[stage, 6] = sy * cp       # qz
 
-            # Terminal reference: extend one step beyond the last propagated
-            # theta_hat.  As the vehicle nears the end, path_theta_hat[-1]
-            # naturally approaches theta_total (clamped in the propagation
-            # loop), so the terminal reaches the endpoint organically.
-            # Deceleration is handled by yref_e (v_theta target = 0 at
-            # terminal), not by a hard position jump.
+            # Terminal reference: one step beyond the last theta_hat (clamped).
             theta_terminal = min(
                 self.path_theta_hat[-1] + v_far * self._dt,
                 self.theta_total,
             )
             p_term, t_term_local, _ = self._get_path_geometry(theta_terminal)
-            theta_term_ahead = min(theta_terminal + heading_offset, self.theta_total)
-            _, t_term_ahead, _ = self._get_path_geometry(theta_term_ahead)
-            t_term = t_term_ahead if np.dot(t_term_local, t_term_ahead) > 0.0 else t_term_local
+            if la["enabled"]:
+                theta_term_ahead = min(theta_terminal + heading_offset, self.theta_total)
+                _, t_term_ahead, _ = self._get_path_geometry(theta_term_ahead)
+                t_term = t_term_ahead if np.dot(t_term_local, t_term_ahead) > 0.0 else t_term_local
+            else:
+                t_term = t_term_local
             self._terminal_t_local = t_term_local
-
 
             self._terminal_ref = np.zeros(self.nx + self.nu)
             self._terminal_ref[:3] = p_term
@@ -1801,8 +1603,6 @@ class DiveControllerMPC(DiveControllerInterface):
         q_ref = self._normalize_quat_wxyz(q_ref_wxyz)
         return -q if np.dot(q, q_ref) < 0.0 else q
 
-    RPM_MIN = -500.0
-    RPM_MAX = 450.0
 
     def set_publishers(self, mpc_solution):
         """Publish actuator commands and update convenience topics."""
@@ -1811,8 +1611,9 @@ class DiveControllerMPC(DiveControllerInterface):
         u_stern, u_rudder = self._map_actuator_commands(mpc_solution)
         
         # Safety measure to really never exceed the RPM limits because we have an internal rpm state estimator
-        u_rpm1 = np.clip(mpc_solution[17], self.RPM_MIN, self.RPM_MAX)
-        u_rpm2 = np.clip(mpc_solution[18], self.RPM_MIN, self.RPM_MAX)
+        rpm_lo, rpm_hi = self.cfg["bounds"]["rpm"]
+        u_rpm1 = np.clip(mpc_solution[17], rpm_lo, rpm_hi)
+        u_rpm2 = np.clip(mpc_solution[18], rpm_lo, rpm_hi)
 
         # Platform signs; ControlInput below stays in model convention.
         self._dive_pub.set_vbs(self._signs.vbs_cmd(u_vbs))
