@@ -101,6 +101,7 @@ class DiveSub():
         self._tf_base_link_global = None
         self._tf_mocap_base_link = None
         self._tf_odom_global = None
+        self._tf_global_odom = None
         self._tf_dr_frame_odom = None
 
         self._states = Odometry()
@@ -278,16 +279,28 @@ class DiveSub():
             return
 
 
+    def _waypoint_pose(self):
+        """
+        geometry_msgs/Pose of the global waypoint. The waypoint is a
+        PoseStamped (waypoint mode, .pose is a Pose) or an Odometry
+        (trajectory mode, .pose is a PoseWithCovariance with a nested .pose).
+        """
+        if self._waypoint_global is None:
+            return None
+        pose = self._waypoint_global.pose
+        return pose.pose if hasattr(pose, 'pose') else pose
+
     def _transform_wp(self):
         if self._waypoint_global is None:
             return
 
-        if self._tf_base_link_global is None:
-            self._loginfo("No tf base link global yet")
+        if self._tf_base_link_global is None or self._tf_odom_global is None:
+            self._loginfo("No tf base link global / odom global yet")
             return
 
-        self._waypoint_in_odom = tf2_geometry_msgs.do_transform_pose(self._waypoint_global.pose, self._tf_odom_global)
-        self._waypoint_in_body = tf2_geometry_msgs.do_transform_pose(self._waypoint_global.pose, self._tf_base_link_global)
+        wp_pose = self._waypoint_pose()
+        self._waypoint_in_odom = tf2_geometry_msgs.do_transform_pose(wp_pose, self._tf_odom_global)
+        self._waypoint_in_body = tf2_geometry_msgs.do_transform_pose(wp_pose, self._tf_base_link_global)
 
     def _transform_state(self):
         #self._loginfo(f"states_in_mocap: {self._states_in_mocap}")
@@ -298,6 +311,9 @@ class DiveSub():
         if self._tf_mocap_base_link is None:
             return 
 
+        if self._tf_global_odom is None:
+            return
+
         self._states_in_mocap.header.frame_id = self._waypoint_global.header.frame_id
         self._states_in_mocap.pose.pose = tf2_geometry_msgs.do_transform_pose(self._states.pose.pose, self._tf_global_odom)
         self._states_in_mocap.twist = self._states.twist
@@ -306,7 +322,11 @@ class DiveSub():
         #self._loginfo(f"states: {self._states.pose.pose.position}")
 
         self._transformed_state_to_mocap = True
-        
+
+        # The DR frame -> odom TF may not have been looked up yet.
+        if self._tf_dr_frame_odom is None:
+            return
+
         self._states_in_dr.header.frame_id = self.robot_name + '/odom'
         self._states_in_dr.pose.pose = tf2_geometry_msgs.do_transform_pose(self._states.pose.pose, self._tf_dr_frame_odom)
         self._states_in_dr.twist = self._states.twist
@@ -316,18 +336,19 @@ class DiveSub():
     # Get methods
     def get_depth_setpoint(self):
         if self._waypoint_in_body is not None:
-            self._depth_setpoint = self._waypoint_global.pose.position.z
+            self._depth_setpoint = self._waypoint_pose().position.z
 
         return self._depth_setpoint
 
 
     def get_pitch_setpoint(self):
         if self._waypoint_in_body is not None:
+            wp_orientation = self._waypoint_pose().orientation
             rpy = euler_from_quaternion([
-                self._waypoint_global.pose.orientation.x,
-                self._waypoint_global.pose.orientation.y,
-                self._waypoint_global.pose.orientation.z,
-                self._waypoint_global.pose.orientation.w])
+                wp_orientation.x,
+                wp_orientation.y,
+                wp_orientation.z,
+                wp_orientation.w])
 
             self._pitch_setpoint = rpy[1]
 
