@@ -1,0 +1,32 @@
+# Platform: real SAM. Selected by `platform:=sam`.
+# Everything here differs between platforms and is not tuning.
+#
+# Signs: +1 = the platform does what the model (SAM_casadi, body FRD) does,
+#        -1 = the opposite (the controller flips it), 0 = unset (the controller
+#        refuses to engage the actuators and says which sign is missing).
+# All signs are UNSET until the bench checks are done:
+#   scripts/tv_sign_check.py --axis vertical|horizontal --rpm 0 --angle 0.1 (watch the nozzle)
+#   scripts/platform_sign_check.py lcg|vbs|props
+robot_name: sam0
+world_prefix: ""
+use_sim_time: false
+odom_frame: sam0/odom
+dr_frame: ""                          # "" = <robot_name>/odom
+
+signs:
+  thrust_vertical: 0                  # +vertical should tilt the propellers UP (nose up)
+  thrust_horizontal: 0                # +horizontal should swing the propellers to STARBOARD
+  lcg_command: 0                      # LCG 100 should move the mass forward (nose down)
+  lcg_feedback: 0
+  vbs_command: 0                      # VBS 100 should sink
+  vbs_feedback: 0
+  rpm1: 0                             # +rpm should push forward
+  rpm2: 0
+
+# Tank walls in the mocap frame (z down). Same tank as the sim.
+walls:
+  x: [0.0, 9.0]
+  y: [-2.5, 2.5]
+  z: [0.0, 3.0]
+
+thruster_deadzone_rpm: -1.0           # about 200 rpm per old notes; -1 = not measured

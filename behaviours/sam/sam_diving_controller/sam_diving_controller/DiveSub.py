@@ -33,8 +33,10 @@ from tf_transformations import euler_from_quaternion
 
 try:
     from .IDivePub import IDivePub, MissionStates
+    from .Platform import platform_from_node
 except: 
     from IDivePub import IDivePub, MissionStates
+    from Platform import platform_from_node
 
 class DiveSub():
     """
@@ -63,11 +65,16 @@ class DiveSub():
         self.robot_name = self._node.get_parameter('robot_name').get_parameter_value().string_value
         self._robot_base_link = self.robot_name + '/base_link'+ tf_suffix
 
-        use_sim_time = self._node.get_parameter('use_sim_time').get_parameter_value().bool_value
-        if use_sim_time:
-            self._odom_link = 'unity_origin'
+        # Frame of the vehicle odometry: from the platform file, not use_sim_time.
+        self.platform = platform_from_node(self._node, required=False)
+        if self.platform is not None:
+            self._odom_link = self.platform["odom_frame"]
         else:
-            self._odom_link = self.robot_name + '/odom'
+            # Modes launched without a platform file (PID, joystick): old rule.
+            use_sim_time = self._node.get_parameter('use_sim_time').get_parameter_value().bool_value
+            self._odom_link = 'unity_origin' if use_sim_time else self.robot_name + '/odom'
+            self._node.get_logger().warn(
+                f"No platform_file: odom frame {self._odom_link} chosen from use_sim_time")
 
         self.acados_dir = self._node.get_parameter('acados_dir').get_parameter_value().string_value
         self.world_prefix = self._node.get_parameter('world_prefix').get_parameter_value().string_value

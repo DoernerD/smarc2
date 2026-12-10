@@ -19,6 +19,7 @@ from sam_diving_controller.controllers.DiveControllerInterface import (
     DiveControllerInterface,
 )
 from sam_diving_controller.IDivePub import ActuatorStates, MissionStates
+from sam_diving_controller.Platform import SignMap, platform_from_node, unset_signs
 
 
 class DiveControllerMPC(DiveControllerInterface):
@@ -97,24 +98,15 @@ class DiveControllerMPC(DiveControllerInterface):
         ).get_parameter_value().bool_value
         build = self.build_ocp
 
-        # SIM: workaround for a known Unity-sim bug where the reported LCG
-        # feedback is inverted (publishes 100 when LCG = 0 and vice versa).
-        # Tied to the standard ROS2 ``use_sim_time`` parameter — that
-        # parameter is automatically declared by rclpy on every Node and is
-        # conventionally set to True in simulation launch files (so the
-        # clock is read from /clock) and False on the real vehicle.  This
-        # way the inversion is active exactly when we're running against
-        # the sim, without introducing a separate flag.  Remove this block
-        # and the ``_correct_lcg_feedback`` helper once the sim-side fix
-        # lands.
-        self._invert_lcg_feedback = self._node.get_parameter(
-            "use_sim_time"
-        ).get_parameter_value().bool_value
-        if self._invert_lcg_feedback:
-            self._loginfo(
-                "LCG feedback inversion ENABLED (use_sim_time=True) — "
-                "compensating for Unity sim bug that swaps LCG 0<->100."
-            )
+        # Platform: frames, actuator signs, tank walls (config/platform_<name>.yaml).
+        self.platform = platform_from_node(self._node)
+        self._signs = SignMap(self.platform)
+        self._unset_signs = unset_signs(self.platform)
+        if self._unset_signs:
+            self._node.get_logger().error(
+                f"Platform signs unset: {', '.join(self._unset_signs)}. "
+                "The controller will not engage the actuators until they are set.")
+        self._loginfo(f"Platform signs: {self.platform['signs']}")
 
         # create nmpc object for the OCP
         # SIM: N_horizon 30 -> 45 (Tf 3.0 s -> 4.5 s at dt=0.1).  The 30-stage
@@ -198,17 +190,6 @@ class DiveControllerMPC(DiveControllerInterface):
 
         self.ref_is_traj = ref_is_trajectory
 
-        # Runtime sign calibration for model-vs-robot command conventions.
-        # False = MPC rudder sign matches robot (positive rudder => starboard, per SAM_casadi NED/FRD).
-        # Set to True only if the vehicle turns port when it should turn starboard.
-        self._node.declare_parameter("flip_stern_command", False)
-        self._node.declare_parameter("flip_rudder_command", False)
-        self.flip_stern_command = self._node.get_parameter(
-            "flip_stern_command"
-        ).get_parameter_value().bool_value
-        self.flip_rudder_command = self._node.get_parameter(
-            "flip_rudder_command"
-        ).get_parameter_value().bool_value
         # Keep state and reference in the same frame convention.
         # NOTE: Set to False if trajectory is already generated in FRD/NED convention!
         # Your create_turbo_turn_path.py uses USE_NED_CONVENTION=True, so it's already FRD.
@@ -304,6 +285,14 @@ class DiveControllerMPC(DiveControllerInterface):
 
         if mission_state == MissionStates.CANCELLED:
             self._loginfo_once("Mission Cancelled")
+            self._set_actuators_neutral()
+            return
+
+        # Refuse to drive actuators whose sign on this platform is unknown.
+        if self._unset_signs:
+            self._node.get_logger().error(
+                f"Not engaging: platform signs unset: {', '.join(self._unset_signs)}",
+                throttle_duration_sec=5.0)
             self._set_actuators_neutral()
             return
 
@@ -652,12 +641,10 @@ class DiveControllerMPC(DiveControllerInterface):
 
 
     def _map_actuator_commands(self, mpc_solution):
-        """Map MPC state (stern, rudder angles in model convention) to robot command.
-        Flip sign only here if robot convention is opposite (e.g. positive rudder => port).
-        Do not flip the rates (u_k[2], u_k[3]) used in a_hat_stern/a_hat_rudder."""
-        u_stern = -mpc_solution[15] if self.flip_stern_command else mpc_solution[15]
-        u_rudder = -mpc_solution[16] if self.flip_rudder_command else mpc_solution[16]
-        return u_stern, u_rudder
+        """Map the model's stern and rudder angles to platform commands
+        (platform signs thrust_vertical / thrust_horizontal). The estimators
+        a_hat_stern / a_hat_rudder stay in model convention."""
+        return self._signs.stern(mpc_solution[15]), self._signs.rudder(mpc_solution[16])
 
     def _yaw_from_state_quat(self, q_wxyz):
         """Extract yaw (rad) from state quaternion [w, x, y, z] via xyz euler."""
@@ -1370,21 +1357,6 @@ class DiveControllerMPC(DiveControllerInterface):
 
         return odom_wp
 
-    def _correct_lcg_feedback(self, raw_lcg):
-        """
-        SIM workaround: Unity sim publishes an inverted LCG value (0 <-> 100).
-        When ``use_sim_time`` is True, flip the raw reading so the solver's
-        x[14] matches the physical LCG position (0 = all the way aft,
-        100 = all the way forward, per the SAM_casadi model convention).
-        No-op on the real vehicle (use_sim_time=False).
-
-        Remove this helper and the flag read in __init__ once the sim-side
-        LCG inversion is fixed.
-        """
-        if self._invert_lcg_feedback:
-            return 100.0 - float(raw_lcg)
-        return float(raw_lcg)
-
     def get_state_array(self, state_msg, control_msg, is_init_state=False, is_trajectory=False):
         """
         Build the augmented state vector x (20 elements):
@@ -1409,8 +1381,9 @@ class DiveControllerMPC(DiveControllerInterface):
         x[10] = state_msg.twist.twist.angular.x
         x[11] = state_msg.twist.twist.angular.y
         x[12] = state_msg.twist.twist.angular.z
-        x[13] = control_msg["vbs"]
-        x[14] = self._correct_lcg_feedback(control_msg["lcg"])
+        # Feedback in model convention (platform signs vbs_feedback / lcg_feedback).
+        x[13] = self._signs.vbs_fb(control_msg["vbs"])
+        x[14] = self._signs.lcg_fb(control_msg["lcg"])
 
         # Thrust vectoring and RPM states come from internal estimators, not topic
         # echoes, so they are always consistent with the model's own integration.
@@ -1841,10 +1814,11 @@ class DiveControllerMPC(DiveControllerInterface):
         u_rpm1 = np.clip(mpc_solution[17], self.RPM_MIN, self.RPM_MAX)
         u_rpm2 = np.clip(mpc_solution[18], self.RPM_MIN, self.RPM_MAX)
 
-        self._dive_pub.set_vbs(u_vbs)
-        self._dive_pub.set_lcg(u_lcg)
+        # Platform signs; ControlInput below stays in model convention.
+        self._dive_pub.set_vbs(self._signs.vbs_cmd(u_vbs))
+        self._dive_pub.set_lcg(self._signs.lcg_cmd(u_lcg))
         self._dive_pub.set_thrust_vector(u_rudder, u_stern)
-        self._dive_pub.set_rpm(u_rpm1, u_rpm2)
+        self._dive_pub.set_rpm(self._signs.rpm1(u_rpm1), self._signs.rpm2(u_rpm2))
 
         self._input = ControlInput()
         self._input.vbs = u_vbs

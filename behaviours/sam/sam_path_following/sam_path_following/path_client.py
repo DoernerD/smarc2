@@ -80,6 +80,8 @@ class PathClient(SMARCActionClient):
         self._node.declare_parameter(
             "world_prefix", ""
         )  # choose if we're in the tank of not
+        # Trajectory CSV; empty = the default chosen in run().
+        self._node.declare_parameter("trajectory", "")
             
 
     def uwcomm_start_mission(self, start_msg: Bool):
@@ -128,6 +130,11 @@ class PathClient(SMARCActionClient):
             #HERE / "trajectories" / "gentle_straight_dive_with_return.csv"  # gentle straight dive with return
 
         )
+
+        traj_param = self._node.get_parameter("trajectory").get_parameter_value().string_value
+        if traj_param:
+            file_path = FilePath(traj_param).expanduser()
+        self.logger.info(f"Trajectory file: {file_path}")
 
         np_path = self.read_csv_to_array(file_path)
         self.mpc_trajectory = self.convert_np_path_to_trajectory(np_path)

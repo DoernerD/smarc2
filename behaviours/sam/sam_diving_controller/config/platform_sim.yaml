@@ -1,0 +1,33 @@
+# Platform: Unity sim (KTH tank world). Selected by `platform:=sim`.
+# Everything here differs between platforms and is not tuning.
+#
+# Signs: +1 = the platform does what the model (SAM_casadi, body FRD) does,
+#        -1 = the opposite (the controller flips it), 0 = unset (the controller
+#        refuses to engage the actuators and says which sign is missing).
+# Checked 2026-12-10 with scripts/tv_sign_check.py and
+# scripts/platform_sign_check.py (log: ~/dev/traces/verification/).
+robot_name: sam_auv_v1
+world_prefix: "KTHTank World/"        # mocap frame = world_prefix + "mocap", z down
+use_sim_time: true
+odom_frame: unity_origin              # frame of the vehicle odometry (core states)
+dr_frame: ""                          # dead-reckoning frame; "" = <robot_name>/odom
+
+signs:
+  thrust_vertical: 1                  # +vertical -> nose up (tv_sign_check, and by eye)
+  thrust_horizontal: 1                # +horizontal -> starboard turn (by eye)
+  lcg_command: 1                      # LCG 100 -> nose down (mass forward), -59 deg pitch change 0 -> 100
+  lcg_feedback: -1                    # feedback reads 100 - command (cmd 0 -> 100.0, cmd 100 -> 0.0)
+  vbs_command: 1                      # VBS 100 sinks (+0.090 m/s), VBS 0 rises (-0.028 m/s)
+  vbs_feedback: 1                     # feedback follows command (0 -> 0.5, 100 -> 98.4)
+  rpm1: 1                             # prop 1 alone at +300 rpm: forward 0.12 m/s
+  rpm2: 1                             # prop 2 alone at +300 rpm: forward 0.12 m/s
+# Roll torque of a single propeller is not simulated (no roll with one prop),
+# so the propeller numbering cannot be checked against the model in the sim.
+
+# Tank walls in the mocap frame (z down). Gravel on the floor: usable depth may be 2.5.
+walls:
+  x: [0.0, 9.0]
+  y: [-2.5, 2.5]
+  z: [0.0, 3.0]
+
+thruster_deadzone_rpm: -1.0           # hardware deadzone; -1 = not measured
