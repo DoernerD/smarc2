@@ -4,13 +4,18 @@
 #
 #   run_unity_mpcc.sh [--config FILE] [--override 'a.b=1;c.d=false'] [--name NAME]
 #                     [--trajectory CSV] [--interp X Y Z] [--timeout SEC] [--platform sim]
+#                     [--reset [X Y Z YAW_DEG]]
+#
+# --reset: before the run, teleport the vehicle (sim_reset.py) to the platform's
+# spawn pose, or to the given mocap pose, with neutral actuators, and wait until
+# it has settled. Without --reset the vehicle starts wherever it is.
 #
 # Leaves in ~/dev/traces/unity/<name>_<YYYYmmdd_HHMMSS>/:
 #   trace.csv        the controller's per-tick trace
 #   controller.log   path_client.log   run.txt (settings, outcome, times)
 #
 # Needs Unity running and connected (ROS-TCP-Endpoint up, ROS_DOMAIN_ID 42).
-# The vehicle is not reset between runs: restart the Unity scene first.
+# Without --reset the vehicle is not reset between runs.
 set -u
 
 CONFIG=""
@@ -20,6 +25,8 @@ TRAJ=""
 INTERP=(cubic pchip cubic)   # the 360 path needs pchip on y
 TIMEOUT=400
 PLATFORM=sim
+RESET=""
+RESET_POSE=()
 DOMAIN=${ROS_DOMAIN_ID:-42}
 
 while [ $# -gt 0 ]; do
@@ -31,7 +38,10 @@ while [ $# -gt 0 ]; do
     --interp) INTERP=("$2" "$3" "$4"); shift 4 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --platform) PLATFORM="$2"; shift 2 ;;
-    -h|--help) sed -n 2,14p "$0"; exit 0 ;;
+    --reset)
+      RESET=1; shift
+      if [ $# -ge 4 ] && [[ "$1" =~ ^-?[0-9.]+$ ]]; then RESET_POSE=("$1" "$2" "$3" "$4"); shift 4; fi ;;
+    -h|--help) sed -n 2,19p "$0"; exit 0 ;;
     *) echo "unknown argument $1"; exit 2 ;;
   esac
 done
@@ -72,6 +82,16 @@ ROBOT=$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['ro
 if ! ros2 topic list 2>/dev/null | grep -q "^/$ROBOT/"; then
   echo "No /$ROBOT topics on domain $DOMAIN: is Unity running and connected?" | tee -a "$OUT/run.txt"
   exit 1
+fi
+
+if [ -n "$RESET" ]; then
+  echo "reset: ${RESET_POSE[*]:-spawn}" >> "$OUT/run.txt"
+  python3 -u "$(dirname "$(readlink -f "$0")")/sim_reset.py" --platform "$PLATFORM" \
+    ${RESET_POSE[*]:+--pose ${RESET_POSE[*]}} 2>&1 | tee "$OUT/reset.log"
+  if [ "${PIPESTATUS[0]}" != 0 ]; then
+    echo "reset failed: see reset.log" | tee -a "$OUT/run.txt"; exit 1
+  fi
+  grep "^read" "$OUT/reset.log" | sed 's/^/reset /' >> "$OUT/run.txt"
 fi
 
 cleanup() {

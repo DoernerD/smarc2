@@ -31,3 +31,17 @@ walls:
   z: [0.0, 3.0]
 
 thruster_deadzone_rpm: -1.0           # hardware deadzone; -1 = not measured
+
+# Actuator setting for "neutral" in the reset and the excitation runs (model
+# convention). VBS 50 holds depth to 0.0003 m/s at the spawn (2026-12-10).
+neutral_actuators: {vbs: 50.0, lcg: 50.0}
+
+# Reset (scripts/sim_reset.py). /<robot>/teleport takes a PoseStamped in ENU in
+# the odom frame (frame_id must contain "odom"); it zeroes velocities and resets
+# the actuator joints (VBS near empty, LCG kicked), which then recover in ~10 s.
+# Spawn measured 2026-12-10 from smarc/odom (frame unity_origin) at sim time 62 s
+# after a scene start; TF unity_origin -> mocap: t (4.74, 0, -0.30), R = diag(-1, 1, -1).
+teleport_rise: 0.30                   # m the vehicle rises after a teleport at neutral (0.30-0.32 measured)
+spawn:
+  odom_enu: {x: 3.501, y: 0.0, z: -0.679, yaw_deg: 180.0}   # pitch 1.6 deg nose up
+  mocap: {x: 1.24, y: 0.0, z: 0.37, yaw_deg: 0.0}           # same pose, controller frame
