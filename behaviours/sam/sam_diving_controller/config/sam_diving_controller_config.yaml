@@ -8,6 +8,11 @@
     vbs_pid_ki: 5.0
     vbs_pid_kd: 1.0
     vbs_pid_kaw: 1.0
+    # *_u_neutral: the PID controllers' output offsets (and DivePub's first
+    # message). Not the MPCC's neutral state: the MPCC sends its own neutral
+    # (VBS/LCG from the platform's neutral_actuators) before the trigger and
+    # its emergency state (VBS 0) on solver failure; it uses these values only
+    # while platform signs are unset (it does not engage then).
     vbs_u_neutral: 0.0
     vbs_u_min: 0.0
     vbs_u_max: 100.0

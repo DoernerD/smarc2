@@ -68,7 +68,7 @@ def generate_launch_description():
     args = [
         ("platform", "sim", "platform file config/platform_<platform>.yaml (sim | sam)"),
         ("control_yaml", os.path.join(share, "config", "sam_diving_controller_config.yaml"),
-         "neutral/emergency actuator values"),
+         "PID gains and legacy actuator values (the MPCC's neutral/emergency states come from its config and the platform file)"),
         ("tf_suffix", "", ""),
         ("mpcc_config", "", "MPCC config file merged over the default; empty = default"),
         ("mpcc_overrides", "", "dotted overrides, ';'-separated, e.g. addons.track_tube.enabled=false"),

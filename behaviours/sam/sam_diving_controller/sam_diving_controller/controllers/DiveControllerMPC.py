@@ -109,6 +109,22 @@ class DiveControllerMPC(DiveControllerInterface):
         self.N_horizon = self.ctrl.N_horizon
         self.nmpc = self.ctrl.nmpc
 
+        # Named actuator states (model convention):
+        #   neutral   idle before the mission starts, holds depth: the config's
+        #             `neutral` with VBS/LCG from the platform's trim
+        #             (neutral_actuators). Sent from here until the trigger.
+        #   emergency on solver failure, VBS 0: floats up (cfg failure.emergency,
+        #             published by the controller on failed ticks).
+        self.neutral = dict(self.ctrl.neutral)
+        self.neutral.update({k: float(v) for k, v in (self.platform.get("neutral_actuators") or {}).items()})
+        self.emergency = dict(self.ctrl.emergency)
+        self._loginfo(f"Actuator states: neutral {self.neutral}; emergency {self.emergency}")
+        # DivePub starts from the legacy vbs_u_neutral parameter (0.0 = VBS
+        # empty, which made the vehicle rise while waiting for the trigger).
+        # Load the neutral state instead; DivePub publishes it every tick.
+        if not self._unset_signs:
+            self.set_publishers(self.neutral)
+
         self._prev_commanding = False
         self._loginfo("Dive Controller created")
 
@@ -154,14 +170,15 @@ class DiveControllerMPC(DiveControllerInterface):
             self._set_actuators_neutral()
             return
 
+        # After the mission: unchanged behaviour (VBS 0, the vehicle floats up).
         if mission_state == MissionStates.COMPLETED:
             self._loginfo_once("Mission Complete")
-            self._set_actuators_neutral()
+            self._set_actuators_emergency()
             return
 
         if mission_state == MissionStates.CANCELLED:
             self._loginfo_once("Mission Cancelled")
-            self._set_actuators_neutral()
+            self._set_actuators_emergency()
             return
 
         # Refuse to drive actuators whose sign on this platform is unknown.
@@ -176,6 +193,9 @@ class DiveControllerMPC(DiveControllerInterface):
         self._dive_pub.set_actuator_states(ActuatorStates.ENGAGED, "DC")
 
         if not has_ref:
+            # Waiting for the trigger: hold depth.
+            if not self.ctrl.initialized:
+                self.set_publishers(self.neutral)
             return
 
         self._current_state_in_mocap = self._dive_sub.get_states_in_mocap()
@@ -199,10 +219,10 @@ class DiveControllerMPC(DiveControllerInterface):
         res = self.ctrl.step(x13, vbs, lcg, trace_time=trace_time, debug=self._print_ref_state_debug)
 
         # res.command is what to publish: the solution, clipped to the actuator
-        # limits, or the configured neutral on a failed tick (res.neutral).
+        # limits, or the emergency state on a failed tick (res.emergency).
         # Both go through the platform signs.
         self.set_publishers(res.command)
-        if not res.neutral:
+        if not res.emergency:
             if res.debug is not None:
                 self._print_ref_state_throttle += 1
                 if self._print_ref_state_throttle >= self._print_ref_state_period:
@@ -323,15 +343,21 @@ class DiveControllerMPC(DiveControllerInterface):
     # ---- output ------------------------------------------------------------------
 
     def _set_actuators_neutral(self):
-        """Mission-state neutral. With all platform signs set, publish the
-        controller's neutral (model convention, failure.neutral) through the
-        signs, so VBS 0 means "float up" on every platform; with signs unset,
-        the parameter values as before (the controller does not engage then)."""
+        """Before the mission: the neutral state (holds depth) through the
+        platform signs. With signs unset, the parameter values as before (the
+        controller does not engage then)."""
         if self._unset_signs or not hasattr(self, "ctrl"):
             return super()._set_actuators_neutral()
-        from sam_diving_controller.IDivePub import ActuatorStates
         if self._dive_pub.get_actuator_states() == ActuatorStates.ENGAGED:
-            self.set_publishers(self.ctrl.neutral)
+            self.set_publishers(self.neutral)
+
+    def _set_actuators_emergency(self):
+        """The emergency state (VBS 0, floats up) through the platform signs.
+        With signs unset, the parameter values (the controller does not engage)."""
+        if self._unset_signs or not hasattr(self, "ctrl"):
+            return super()._set_actuators_emergency()
+        if self._dive_pub.get_actuator_states() == ActuatorStates.ENGAGED:
+            self.set_publishers(self.emergency)
 
     def set_publishers(self, command):
         """Publish a command (model convention) with the platform signs.
