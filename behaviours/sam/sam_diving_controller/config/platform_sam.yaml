@@ -50,6 +50,10 @@ limits:
 # (smarc_modelling controller_base.ThrusterMap).
 thruster_deadband_rpm: {rpm1: 200.0, rpm2: 200.0}   # PLACEHOLDER
 
+# State sent when the mission ends (COMPLETED or CANCELLED): neutral or emergency.
+# Solver failures always send the emergency state.
+end_of_mission: emergency                   # VBS 0, the vehicle floats up (unchanged behaviour)
+
 # Controller model parameter set (smarc_modelling vehicles/params/sam_<set>.yaml,
 # or a file); launch argument model_params overrides it.
 model_params: default

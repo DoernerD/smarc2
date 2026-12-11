@@ -118,7 +118,20 @@ class DiveControllerMPC(DiveControllerInterface):
         self.neutral = dict(self.ctrl.neutral)
         self.neutral.update({k: float(v) for k, v in (self.platform.get("neutral_actuators") or {}).items()})
         self.emergency = dict(self.ctrl.emergency)
-        self._loginfo(f"Actuator states: neutral {self.neutral}; emergency {self.emergency}")
+        # End of the mission (COMPLETED or CANCELLED): the platform's
+        # end_of_mission, "neutral" (hold depth; sim) or "emergency" (float up;
+        # the real vehicle, the old behaviour). Solver failures always send the
+        # emergency state.
+        eom = self.platform.get("end_of_mission", "emergency")
+        if eom not in ("neutral", "emergency"):
+            raise ValueError(f"platform end_of_mission {eom!r}: neutral | emergency")
+        self.end_state = self.neutral if eom == "neutral" else self.emergency
+        self._loginfo(f"Actuator states: neutral {self.neutral}; emergency {self.emergency}; "
+                      f"end of mission: {eom}")
+        # Trace rows after the mission ended (state only, no solve), for this long.
+        self._node.declare_parameter("post_trace_s", 60.0)
+        self._post_trace_s = self._node.get_parameter("post_trace_s").get_parameter_value().double_value
+        self._end_t0 = None
         # DivePub starts from the legacy vbs_u_neutral parameter (0.0 = VBS
         # empty, which made the vehicle rise while waiting for the trigger).
         # Load the neutral state instead; DivePub publishes it every tick.
@@ -170,15 +183,15 @@ class DiveControllerMPC(DiveControllerInterface):
             self._set_actuators_neutral()
             return
 
-        # After the mission: unchanged behaviour (VBS 0, the vehicle floats up).
+        # After the mission: the platform's end-of-mission state.
         if mission_state == MissionStates.COMPLETED:
             self._loginfo_once("Mission Complete")
-            self._set_actuators_emergency()
+            self._set_actuators_end()
             return
 
         if mission_state == MissionStates.CANCELLED:
             self._loginfo_once("Mission Cancelled")
-            self._set_actuators_emergency()
+            self._set_actuators_end()
             return
 
         # Refuse to drive actuators whose sign on this platform is unknown.
@@ -350,6 +363,36 @@ class DiveControllerMPC(DiveControllerInterface):
             return super()._set_actuators_neutral()
         if self._dive_pub.get_actuator_states() == ActuatorStates.ENGAGED:
             self.set_publishers(self.neutral)
+
+    def _set_actuators_end(self):
+        """End of the mission: the platform's end_of_mission state through the
+        platform signs; with signs unset, the old parameter values. Also
+        writes state-only trace rows for post_trace_s."""
+        if self._unset_signs or not hasattr(self, "ctrl"):
+            return super()._set_actuators_emergency()
+        if self._dive_pub.get_actuator_states() == ActuatorStates.ENGAGED:
+            self.set_publishers(self.end_state)
+        self._trace_after_end()
+
+    def _trace_after_end(self):
+        if self._trace_writer is None:
+            return
+        now = time.time()
+        if self._end_t0 is None:
+            self._end_t0 = now
+        if now - self._end_t0 > self._post_trace_s:
+            return
+        st = self._dive_sub.get_states_in_mocap()
+        if st is None:
+            return
+        x13 = self._odom_to_x13(self.convert_flu_to_frd(st, True))
+        ctl = self._dive_sub.get_control_input()
+        try:
+            self._trace_writer.writerow(self.ctrl.idle_trace_row(
+                TRACE_HEADER, now - self._trace_t0, now, x13, self.end_state,
+                self._signs.vbs_fb(ctl["vbs"]), self._signs.lcg_fb(ctl["lcg"]), "ENDED"))
+        except Exception as exc:
+            self._logwarn(f"trace CSV write failed after the mission: {exc}")
 
     def _set_actuators_emergency(self):
         """The emergency state (VBS 0, floats up) through the platform signs.

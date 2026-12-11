@@ -4,7 +4,11 @@
 #
 #   run_unity_mpcc.sh [--config FILE] [--override 'a.b=1;c.d=false'] [--name NAME] [--mode path|area_turn]
 #                     [--trajectory CSV] [--interp X Y Z] [--timeout SEC] [--platform sim]
-#                     [--reset [X Y Z YAW_DEG]] [--model-params default|sim|FILE]
+#                     [--reset [X Y Z YAW_DEG]] [--model-params default|sim|FILE] [--post SEC]
+#
+# --post SEC: after completion keep the controller up SEC seconds (it sends the
+# platform's end_of_mission state and writes state-only trace rows, ctrl_state
+# ENDED), to see the hold at the end.
 #
 # --reset: before the run, teleport the vehicle (sim_reset.py) to the platform's
 # spawn pose, or to the given mocap pose, with neutral actuators, and wait until
@@ -29,6 +33,7 @@ RESET=""
 MODEL_PARAMS=""
 MODE=""
 RESET_POSE=()
+POST=0
 DOMAIN=${ROS_DOMAIN_ID:-42}
 
 while [ $# -gt 0 ]; do
@@ -42,6 +47,7 @@ while [ $# -gt 0 ]; do
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --platform) PLATFORM="$2"; shift 2 ;;
     --model-params) MODEL_PARAMS="$2"; shift 2 ;;
+    --post) POST="$2"; shift 2 ;;
     --reset)
       RESET=1; shift
       if [ $# -ge 4 ] && [[ "$1" =~ ^-?[0-9.]+$ ]]; then RESET_POSE=("$1" "$2" "$3" "$4"); shift 4; fi ;;
@@ -75,6 +81,7 @@ ROBOT=$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['ro
   echo "start: $(date -Is)"
   echo "platform: $PLATFORM  robot: $ROBOT  domain: $DOMAIN"
   echo "config: ${CONFIG:-default}"
+  echo "smarc_modelling import: $(python3 -c 'import smarc_modelling.control as c, os; print(os.path.dirname(c.__file__))' 2>/dev/null)"
   echo "overrides: ${OVERRIDES:-none}"
   echo "trajectory: ${TRAJ:-path_client default}"
   echo "interpolators: ${INTERP[*]}"
@@ -150,6 +157,7 @@ while :; do
   sleep 1
 done
 ELAPSED=$(( $(date +%s) - T0 ))
+[ "$OUTCOME" = completed ] && [ "$POST" != 0 ] && { echo "post: $POST s" >> "$OUT/run.txt"; sleep "$POST"; }
 sleep 2   # let the last trace rows flush
 
 {
