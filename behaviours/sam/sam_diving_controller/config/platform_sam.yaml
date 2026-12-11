@@ -44,7 +44,11 @@ limits:
   hull_nose: 0.66                     # m, base_link to the nose tip
   hull_tail: 0.77                     # m, base_link to the back of the nozzle
 
-thruster_deadzone_rpm: -1.0           # about 200 rpm per old notes; -1 = not measured
+# Propeller deadband per propeller (rpm): |command| below it gives (almost) no
+# thrust. PLACEHOLDER, not measured: the thrusters need about 150-200 rpm to
+# start moving. The controller never publishes a command inside it
+# (smarc_modelling controller_base.ThrusterMap).
+thruster_deadband_rpm: {rpm1: 200.0, rpm2: 200.0}   # PLACEHOLDER
 
 # Controller model parameter set (smarc_modelling vehicles/params/sam_<set>.yaml,
 # or a file); launch argument model_params overrides it.

@@ -45,7 +45,11 @@ limits:
   hull_nose: 0.66                     # m, base_link to the nose tip
   hull_tail: 0.77                     # m, base_link to the back of the nozzle
 
-thruster_deadzone_rpm: -1.0           # hardware deadzone; -1 = not measured
+# Propeller deadband per propeller (rpm): |command| below it gives no thrust.
+# Unity (SMARCAssets SAMActuators.prefab, Propeller.RPMMin): thruster1 (front)
+# 0, thruster2 (back) 200. The controller never publishes a command inside it
+# (smarc_modelling controller_base.ThrusterMap).
+thruster_deadband_rpm: {rpm1: 0.0, rpm2: 200.0}
 
 # Actuator setting for "neutral" in the reset and the excitation runs (model
 # convention). VBS 50 holds depth to 0.0003 m/s at the spawn (2026-12-10).
