@@ -26,6 +26,9 @@ WALLS = {"x": [0.0, 9.0], "y": [-2.5, 2.5], "z": [0.0, 3.0]}
 def read_run(d):
     with open(os.path.join(d, "trace.csv")) as f:
         rows = list(csv.DictReader(f))
+    # Only the controller's ticks: rows after the end of the mission
+    # (ctrl_state ENDED, run_unity_mpcc.sh --post) are state only.
+    rows = [r for r in rows if r.get("ctrl_state") != "ENDED"]
     txt = open(os.path.join(d, "run.txt")).read()
     over = dict(re.findall(r"([\w.]+)=([^;\n]+)", txt.split("overrides:", 1)[1].splitlines()[0]))
     outcome = re.search(r"outcome: (\w+)", txt)
