@@ -38,7 +38,12 @@ limits:
   # valid only below 90 (see smarc_modelling control/control.py).
   pitch_max_deg: 45.0                 # the controller's value since 2026-04-22 (8600a7b), kept so sim runs
                                       # stay comparable
-  hull_half_length: 0.75              # m, CO to nose / tail along the hull axis (1.5 m hull); not measured
+  # Hull ends along the hull axis from base_link (CO), from the Unity asset
+  # (SMARCAssets f89c198, sam_auv_v1.prefab + SAM_HULL/SAM_NOZZLE.dae, handoff 06):
+  # nose tip +0.657 m; hull tube end -0.677 m; nozzle and propellers -0.766 m.
+  # The tail value includes the nozzle (what would touch a wall).
+  hull_nose: 0.66                     # m, base_link to the nose tip
+  hull_tail: 0.77                     # m, base_link to the back of the nozzle
 
 thruster_deadzone_rpm: -1.0           # hardware deadzone; -1 = not measured
 
