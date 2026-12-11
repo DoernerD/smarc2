@@ -58,6 +58,11 @@ class DiveControllerMPC(DiveControllerInterface):
         cfg_over = self._node.get_parameter("mpcc_overrides").get_parameter_value().string_value
         # mpcc_mode: "path" (default) or "area_turn"; a config file's `mode:` key also selects it.
         self._node.declare_parameter("mpcc_mode", "")
+        # mission: a mission file or a name in smarc_modelling control/missions/
+        # (smarc_modelling.control.mission): a sequence of path and area-turn
+        # segments in one controller. Set, it replaces mpcc_mode/mpcc_config.
+        self._node.declare_parameter("mission", "")
+        self.mission = self._node.get_parameter("mission").get_parameter_value().string_value or None
         mode = self._node.get_parameter("mpcc_mode").get_parameter_value().string_value or None
         self.cfg = load_config(cfg_path or None, [o for o in cfg_over.split(";") if o.strip()], kind=mode)
         self.area_mode = self.cfg.get("mode") == "area_turn"
@@ -93,7 +98,17 @@ class DiveControllerMPC(DiveControllerInterface):
         self._loginfo(f"Model parameter set: {model_params}")
 
         log_fns = {"info": self._loginfo, "warn": self._logwarn, "info_once": self._loginfo_once}
-        if self.area_mode:
+        if self.mission:
+            # As in area mode, the trajectory from the path client only starts
+            # the mission; the segments come from the mission file.
+            from smarc_modelling.control.mission import MissionController
+            self.ctrl = MissionController(
+                self.mission, walls=self.platform.get("walls"), limits=self.platform, build=build, rate=self._dt,
+                log=lambda level, msg: log_fns[level](msg), model_params=model_params)
+            self.area_mode = True          # completion is reported like an area turn
+            self._loginfo(f"Mission {self.mission}: " + ", ".join(
+                s["type"] for s in self.ctrl.mission["segments"]))
+        elif self.area_mode:
             # The trajectory from the path client only starts the mission; the
             # task (centre, radius, heading change, depth) comes from the config.
             from smarc_modelling.control.area_turn_controller import AreaTurnController
@@ -451,7 +466,11 @@ class DiveControllerMPC(DiveControllerInterface):
             os.makedirs(os.path.dirname(abspath) or ".", exist_ok=True)
             self._trace_file = open(abspath, "w", newline="", buffering=1)
             self._trace_writer = csv.writer(self._trace_file)
-            self._trace_writer.writerow(TRACE_HEADER)
+            extra = []
+            if getattr(self, "mission", None):
+                from smarc_modelling.control.mission import TRACE_EXTRA
+                extra = TRACE_EXTRA
+            self._trace_writer.writerow(TRACE_HEADER + extra)
             self._trace_t0 = time.time()
             atexit.register(self._close_trace_csv)
             self._loginfo(f"MPCC trace CSV opened: {abspath}")
